@@ -31,7 +31,7 @@ you are testing (for example, `cluster-b`, `cluster-c`, `cluster-d`, or `cluster
 ```bash
 python3 --version
 python3 inventory.py local --system cluster-a --resolve --out reports/cluster-a
-cat reports/cluster-a/report.md
+cat reports/cluster-a/report.txt
 ```
 
 If you want to inspect only one application, add `--app matlab` or
@@ -148,14 +148,42 @@ python3 inventory.py report --out reports/combined \
 The report operation is offline; it does not contact a cluster. Local and
 SSH collection have the same schema.
 
-## 4. Read the results
+## 4. Read the results — terminal first
+
+The `local`, `fleet`/`collect`, and `report` commands now print a formatted
+terminal report automatically. No browser, web server, pager, pip package, or
+GUI is required. Output is grouped by system, then application, then module.
+For each module you see the observed release, maintenance update, exact build
+(if recorded), default and alias indicators, the module tree and modulefile,
+installation root, executable and product metadata. Direct symbolic links and
+paths that resolve differently through a linked ancestor are distinguished;
+their canonical targets are shown beneath the original paths.
+
+The output adapts to terminal width, and color is used only on an interactive
+terminal by default (respecting `NO_COLOR` and `TERM=dumb`). All the status
+labels remain legible without color. Long paths wrap instead of silently
+truncating; exact unwrapped paths are preserved in the structured exports.
+
+View an existing inventory without loading modules or making SSH connections:
+
+```bash
+python3 inventory.py terminal reports/cluster-a
+python3 inventory.py terminal reports/fleet --app matlab
+python3 inventory.py terminal reports/fleet --width 120 --color never
+```
+
+You can also use `cat reports/cluster-a/report.txt` or your usual terminal pager
+to read the saved plain-text report. Pass `--no-terminal` to the collection
+commands if you only want files. `--width` and `--color auto|always|never`
+apply to terminal display; the saved `report.txt` is always plain text.
 
 Each output directory contains:
 
 | File | Purpose |
 | --- | --- |
+| `report.txt` | Primary terminal-first report; plain text, including symbolic-link targets and application/module paths |
 | `report.html` | Standalone, browser-friendly report with summary cards, cross-system review, release/update comparisons and expandable paths; no external assets |
-| `report.md` | Terminal-friendly system-by-application overview and module detail |
+| `report.md` | Markdown system-by-application overview and module detail |
 | `inventory.csv` | One row per advertised module; paths, alias targets, product version/update metadata and status, filterable in a spreadsheet |
 | `assessment.json` | Computed system review and rows including observed release, installed update, reviewed update, build evidence, maintenance status and source |
 | `snapshot.json` | Raw structured evidence, comparator catalog, full path/symlink and file fingerprint records |

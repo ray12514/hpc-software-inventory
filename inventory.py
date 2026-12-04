@@ -10,8 +10,10 @@ import os
 from pathlib import Path
 import re
 import shlex
+import shutil
 import subprocess
 import sys
+import textwrap
 import xml.etree.ElementTree as ET
 
 SCHEMA = 1
@@ -620,10 +622,227 @@ details{min-width:120px}summary{cursor:pointer;color:#146e79;font-weight:600}dl{
         + "<h2>Vendor release baseline</h2>" + table(["Application", "Latest release family", "Source"], sources)
         + "<h2>System review</h2>" + table(["System", "Site", "Application", "Target release", "Visible modules", "Default release evidence", "Review"], summaries)
         + "<h2>Module and installation evidence</h2>" + table(["System", "Application", "Module", "Observed release", "Release comparison", "Release evidence", "Installed build", "Installed update", "Reviewed update for release", "Maintenance comparison", "Update evidence", "Details"], details)
-        + "<p>Full exports: inventory.csv · assessment.json · snapshot.json. Missing visible modules do not prove absence.</p></main></body></html>")
+        + "<p>Full exports: report.txt · inventory.csv · assessment.json · snapshot.json. Missing visible modules do not prove absence.</p></main></body></html>")
 
 
-def report(snapshots, apps, catalog, dest):
+# Terminal report: deliberately stdlib-only and ASCII-friendly for HPC login shells.
+TERMINAL_COLORS = {"heading": "1;36", "module": "1", "good": "32", "review": "33", "error": "31", "muted": "2"}
+
+
+def terminal_text(value, missing="not observed"):
+    if value is None or value == "":
+        return missing
+    # Never pass terminal control sequences from modulefile or product metadata.
+    return "".join(c if c.isprintable() else "?" for c in str(value))
+
+
+def terminal_width(value=None):
+    return value if value is not None else max(48, min(160, shutil.get_terminal_size(fallback=(100, 24)).columns))
+
+
+def terminal_color(mode):
+    if mode == "always":
+        return True
+    if mode == "never":
+        return False
+    return sys.stdout.isatty() and os.environ.get("TERM") != "dumb" and "NO_COLOR" not in os.environ
+
+
+def terminal_report(snapshots, apps, catalog, width=100, color=False):
+    """Render collected evidence, not a filesystem probe on the viewing system."""
+    lines = []
+    computed = {(r["system"], r["application"], r.get("module")): r for r in rows(snapshots, apps)}
+    summaries = {(r["system"], r["application"]): r for r in summary_rows(snapshots, apps, list(computed.values()))}
+    successful = sum(s.get("status") == "ok" for s in snapshots)
+
+    def add(value="", prefix="", continuation=None, tone=None):
+        if not value:
+            lines.append(prefix.rstrip())
+            return
+        wrapped = textwrap.wrap(terminal_text(value), width=width, initial_indent=prefix,
+                                subsequent_indent=prefix if continuation is None else continuation,
+                                break_long_words=True, break_on_hyphens=False)
+        for line in wrapped:
+            if color and tone:
+                line = "\x1b[" + TERMINAL_COLORS[tone] + "m" + line + "\x1b[0m"
+            lines.append(line)
+
+    def field(label, value, tone=None, depth=4):
+        prefix = " " * depth + f"{label:<16} "
+        add(value, prefix, " " * len(prefix), tone)
+
+    def path(label, info):
+        original = info.get("path")
+        if not original:
+            field(label, "not observed")
+            return
+        resolved = info.get("realpath")
+        suffix = " [symlink]" if info.get("is_symlink") else " [resolved path differs]" if resolved and resolved != original else ""
+        if info.get("unreadable"):
+            suffix += " [unreadable/missing]"
+        field(label, terminal_text(original) + suffix)
+        if resolved and resolved != original:
+            field("", "-> " + terminal_text(resolved), tone="muted")
+        elif info.get("link_target") and info.get("is_symlink"):
+            field("", "-> " + terminal_text(info["link_target"]), tone="muted")
+
+    def distinct_paths(items):
+        unique = {}
+        for info in items:
+            if info.get("path"):
+                unique.setdefault(info["path"], info)
+        # The canonical target is already printed beneath its alias. Keep all
+        # distinct symlinks and independent paths; avoid printing it twice.
+        targets = {i["realpath"] for i in unique.values()
+                   if i.get("realpath") and i["realpath"] != i["path"]}
+        return [i for p, i in unique.items() if p not in targets or i.get("is_symlink")]
+
+    release_status = {"matches_release": ("Matches vendor release", "good"),
+                      "older_release": ("Older release family", "review"),
+                      "newer_than_baseline": ("Newer than reviewed catalog", "review"),
+                      "version_evidence_conflict": ("Release evidence conflicts", "error"),
+                      "inspection_incomplete": ("Module inspection incomplete", "review"),
+                      "not_visible": ("Not currently visible", "review"),
+                      "unknown": ("Release unknown", "review")}
+    update_status = {"matches_reviewed_update": ("Matches reviewed update", "good"),
+                     "older_reviewed_update": ("Older update indicated", "review"),
+                     "newer_than_reviewed_update": ("Newer than reviewed update", "review"),
+                     "target_not_verified": ("Vendor update target unverified", "review"),
+                     "installed_update_unknown": ("Installed update unknown", "review"),
+                     "update_evidence_conflict": ("Update evidence conflicts", "error"),
+                     "release_not_resolved": ("Release not resolved", "review")}
+    evidence_name = {"product_metadata": "product metadata", "install_path_hint": "path hint",
+                     "module_label": "module label", "unknown": "unknown"}
+    add("HPC SOFTWARE INVENTORY", tone="heading")
+    add("=" * width, tone="heading")
+    add(f"Systems: {len(snapshots)}  |  Collected: {successful}/{len(snapshots)}  |  Catalog: {terminal_text(catalog.get('reviewed'), 'unreviewed')}")
+    add("Release and update comparisons are evidence-based; unknowns are not patch certification.", tone="muted")
+
+    for snap in snapshots:
+        system = snap["system"]
+        label = "SYSTEM " + terminal_text(system)
+        if snap.get("site"):
+            label += "  |  " + terminal_text(snap["site"])
+        status = snap.get("status")
+        add()
+        add(label, tone="heading")
+        add("-" * width, tone="heading")
+        add("Collection: " + ("discovery complete" if status == "ok" else terminal_text(status)), tone="good" if status == "ok" else "error")
+        if snap.get("collected_at"):
+            add("Collected:  " + terminal_text(snap["collected_at"]), tone="muted")
+
+        for app_id, app in apps.items():
+            observed = snap.get("applications", {}).get(app_id, {})
+            records = observed.get("records", [])
+            system_summary = summaries[(system, app_id)]
+            count = system_summary["visible_modules"]
+            hidden = sum(r.get("availability") != "visible" for r in records)
+            display = app.get("display", app_id)
+            vendor = terminal_text(app.get("latest_release"), "unverified")
+            add()
+            add(f"{display}  |  {count} visible" + (f" + {hidden} hierarchy-only" if hidden else "") + f"  |  Vendor release: {vendor}",
+                tone="heading")
+            if not records:
+                missing = computed.get((system, app_id, None), {}).get("status", "not_collected")
+                add("No visible module in this context." if missing == "not_visible" else "Discovery status: " + terminal_text(missing), "  ", tone="review")
+                continue
+            trees = list(dict.fromkeys(p for record in records for p in record.get("listed_modulepaths", [])))
+            for i, tree in enumerate(trees):
+                field("Module tree" if i == 0 else "", tree, depth=2)
+            if not trees:
+                field("Module tree", "not observed", depth=2)
+            field("Review", system_summary["review"], depth=2, tone="muted")
+
+            for record in records:
+                r = computed[(system, app_id, record["module"])]
+                module = terminal_text(record["module"])
+                flags = []
+                if record.get("default_for"):
+                    flags.append("DEFAULT TARGET")
+                if record.get("alias_targets"):
+                    flags.append("ALIAS")
+                if record.get("availability") != "visible":
+                    flags.append("HIERARCHY ONLY")
+                add()
+                add(module + "".join("  [" + flag + "]" for flag in flags), "  ", tone="module")
+                if record.get("availability") != "visible":
+                    field("Inspection", "not visible in current module context")
+                    continue
+                label_value = terminal_text(r.get("module_version"), "unversioned")
+                observed_value = terminal_text(r.get("observed_release"), "unknown")
+                source = evidence_name.get(r.get("release_evidence"), "unknown")
+                field("Module label", label_value)
+                if record.get("default_for"):
+                    field("Default for", ", ".join(record["default_for"]))
+                field("Release", f"{observed_value} ({source})")
+                verdict, tone = release_status.get(r.get("status"), (terminal_text(r.get("status")), "review"))
+                field("Release review", verdict, tone=tone)
+                kind = "MR" if app.get("version_scheme") == "tecplot" else "Update"
+                installed = r.get("installed_update")
+                target = r.get("latest_update_for_release")
+                installed_text = f"{kind} {installed} ({evidence_name.get(r.get('update_evidence'), 'unknown')})" if installed is not None else "unknown"
+                target_text = f"{kind} {target}" if target is not None else "unverified"
+                field("Installed update", installed_text)
+                field("Reviewed target", target_text + (f" for {observed_value}" if target is not None else " for this release"))
+                verdict, tone = update_status.get(r.get("maintenance_status"), (terminal_text(r.get("maintenance_status")), "review"))
+                field("Update review", verdict, tone=tone)
+                field("Product build", terminal_text(r.get("product_version"), "unknown"))
+                if r.get("latest_build_for_release"):
+                    field("Reviewed build", r["latest_build_for_release"])
+                    field("Build review", terminal_text(r.get("build_status")).replace("_", " "))
+                for alias in record.get("alias_targets", []):
+                    field("Module alias", "-> " + terminal_text(alias))
+                modulefile = record.get("modulefile", {})
+                path("Modulefile", modulefile)
+                for listed in record.get("listed_files", []):
+                    if listed.get("path") != modulefile.get("path"):
+                        path("Listed file", listed)
+                install = distinct_paths(record.get("install_roots", []))
+                if install:
+                    for root in install:
+                        path("Install root", root)
+                else:
+                    field("Install root", "not resolved")
+                    for directory in record.get("path_dirs", []):
+                        field("Module PATH", directory)
+                resolved = record.get("resolution", {})
+                exe = distinct_paths(record.get("executables", []) + [
+                    e for e in resolved.get("executables", []) if e.get("evidence") != "preexisting_path"])
+                if exe:
+                    for executable in exe:
+                        path("Executable", executable)
+                else:
+                    field("Executable", "not observed in inspected paths")
+                product = record.get("product_metadata", {})
+                for metadata in record.get("product_metadata_candidates", []) or ([product] if product else []):
+                    info = metadata.get("file", {})
+                    if info.get("path"):
+                        path("Version metadata", info)
+                    # If multiple files disagree, present each candidate instead
+                    # of hiding the conflicting build behind one displayed value.
+                    if len(record.get("product_metadata_candidates", [])) > 1:
+                        field("Metadata value", " | ".join(terminal_text(metadata.get(k), "unknown") for k in ("release", "description", "version")))
+                if record.get("show_status") != "ok":
+                    field("Module show", terminal_text(record.get("show_status")), tone="review")
+                if resolved and resolved.get("status") != "ok":
+                    field("Load check", terminal_text(resolved.get("status")), tone="review")
+                elif not resolved:
+                    field("Load check", "not requested; static module evidence only", tone="muted")
+
+    add()
+    add("=" * width, tone="heading")
+    add("Reports retain full paths and raw evidence. An unobserved module or path does not prove software is absent.", tone="muted")
+    return "\n".join(lines) + "\n"
+
+
+def width_arg(value):
+    width = int(value)
+    if not 48 <= width <= 240:
+        raise argparse.ArgumentTypeError("width must be between 48 and 240")
+    return width
+
+
+def report(snapshots, apps, catalog, dest, show_terminal=False, width=None, color=False):
     dest = Path(dest)
     dest.mkdir(parents=True, exist_ok=True)
     fields = ("system site application module module_version latest_release status release_evidence observed_release installed_update update_evidence latest_update_for_release latest_build_for_release build_status maintenance_status maintenance_reviewed maintenance_source availability default_for modulefile modulefile_realpath modulefile_sha256 listed_modulepaths path_dirs alias_targets install_roots install_realpaths executables executable_realpaths preexisting_executables product_release product_version product_description show_status resolution_status").split()
@@ -647,18 +866,27 @@ def report(snapshots, apps, catalog, dest):
               "|---|---|---|---|---|---|---:|---:|---|---|---|"]
     for r in records:
         lines.append("| " + " | ".join(md_cell(r.get(f)) for f in ("system", "application", "module", "observed_release", "status", "release_evidence", "installed_update", "latest_update_for_release", "maintenance_status", "update_evidence", "install_realpaths")) + " |")
-    lines += ["", "See report.html for a browser-friendly review, inventory.csv for all paths, assessment.json for machine-readable comparisons, and snapshot.json for raw evidence. Missing visible modules do not prove software is absent."]
+    lines += ["", "See report.txt for terminal review, report.html for a browser-friendly review, inventory.csv for all paths, assessment.json for machine-readable comparisons, and snapshot.json for raw evidence. Missing visible modules do not prove software is absent."]
     (dest / "report.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
     (dest / "report.html").write_text(html_report(records, summary, apps, catalog, snapshots), encoding="utf-8")
     write_json(dest / "assessment.json", {"schema": SCHEMA, "catalog_reviewed": catalog.get("reviewed"), "summary": summary, "records": records})
     write_json(dest / "snapshot.json", {"schema": SCHEMA, "catalog": {"reviewed": catalog.get("reviewed"), "applications": apps}, "snapshots": snapshots})
-    print(dest / "report.html")
-    print(dest / "report.md")
+    width = terminal_width(width)
+    plain = terminal_report(snapshots, apps, catalog, width=width)
+    (dest / "report.txt").write_text(plain, encoding="utf-8")
+    if show_terminal:
+        print(terminal_report(snapshots, apps, catalog, width=width, color=color), end="")
+        print("Saved reports: " + str(dest / "report.txt"))
+    else:
+        print(dest / "report.txt")
 
 
 def load_snapshots(paths):
     results = {}
     for p in paths:
+        p = Path(p)
+        if p.is_dir():
+            p = p / "snapshot.json"
         data = read_json(p)
         for snap in data.get("snapshots", [data]):
             if snap.get("schema") != SCHEMA or not isinstance(snap.get("applications"), dict):
@@ -744,12 +972,16 @@ def select_apps(catalog, names):
 def parser():
     p = argparse.ArgumentParser(description=__doc__)
     sub = p.add_subparsers(dest="command", required=True)
-    for name in ("local", "collect", "fleet", "report"):
+    for name in ("local", "collect", "fleet", "report", "terminal"):
         q = sub.add_parser(name)
         q.add_argument("--catalog", default=str(HERE / "catalog.json"))
         q.add_argument("--app", action="append", help="catalog application ID; repeat to select multiple")
-        q.add_argument("--out", required=True, help="local report directory")
-        if name != "report":
+        if name != "terminal":
+            q.add_argument("--out", required=True, help="local report directory")
+            q.add_argument("--no-terminal", action="store_true", help="write reports without printing the full terminal view")
+        q.add_argument("--width", type=width_arg, help="terminal columns (48-240; otherwise detect terminal width)")
+        q.add_argument("--color", choices=("auto", "always", "never"), default="auto", help="terminal styling; report.txt is always plain text")
+        if name not in ("report", "terminal"):
             q.add_argument("--resolve", action="store_true", help="load selected modules in isolated child shells; never run apps")
             q.add_argument("--spider", action="store_true", help="also discover Lmod hidden hierarchy names")
             q.add_argument("--module-timeout", type=int, default=30)
@@ -763,7 +995,7 @@ def parser():
             q.add_argument("--interactive", action="store_true", help="allow normal SSH authentication prompts")
             q.add_argument("--host-timeout", type=int, default=300)
         else:
-            q.add_argument("snapshots", nargs="+")
+            q.add_argument("snapshots", nargs="+", help="snapshot.json files or report directories")
     q = sub.add_parser("diff")
     q.add_argument("before")
     q.add_argument("after")
@@ -807,7 +1039,11 @@ def main():
                 snaps.append(snapshot)
         else:
             snaps = load_snapshots(args.snapshots)
-        report(snaps, apps, catalog, args.out)
+        if args.command == "terminal":
+            print(terminal_report(snaps, apps, catalog, width=terminal_width(args.width), color=terminal_color(args.color)), end="")
+        else:
+            report(snaps, apps, catalog, args.out, show_terminal=not args.no_terminal,
+                   width=args.width, color=terminal_color(args.color))
         return 0 if all(s["status"] == "ok" for s in snaps) else 2
     except (OSError, ValueError, KeyError, TypeError) as exc:
         print("Inventory: " + str(exc), file=sys.stderr)

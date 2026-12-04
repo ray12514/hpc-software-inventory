@@ -1,4 +1,7 @@
+import contextlib
+import io
 import json
+import re
 import os
 from pathlib import Path
 import subprocess
@@ -247,6 +250,69 @@ EOF
             with patch.object(inv.subprocess, "run", return_value=subprocess.CompletedProcess([], 1, "", "")) as run:
                 inv.remote("a", {"host": host, "username": user}, self.apps, args)
                 self.assertEqual(run.call_args.args[0][-2], expected)
+
+    def test_terminal_report_paths_and_updates(self):
+        snap = self.collect(resolve=True)
+        rendered = inv.terminal_report([snap], self.apps, self.catalog, width=240)
+        for value in ("HPC SOFTWARE INVENTORY", "SYSTEM test", "MATLAB/R2025b", "Tecplot 360",
+                      "Module tree", "DEFAULT TARGET", "ALIAS", "Module alias", "Modulefile",
+                      "Install root", "Version metadata", "Update 2 (product metadata)", "25.2.0.123",
+                      str(self.current), os.path.realpath(str(self.mat)), str(self.mfile),
+                      "[symlink]", "-> " + os.path.realpath(str(self.mat)), "load_failed"):
+            self.assertIn(value, rendered)
+        self.assertIn("Product build", rendered)
+        self.assertIn("Vendor update target unverified", rendered)
+        self.assertNotIn("secret-license-value", rendered)
+        self.assertNotIn(chr(27), rendered)
+
+    def test_terminal_width_color_and_control_data(self):
+        snap = self.collect()
+        snap["site"] = "sample" + chr(27) + "[31m"
+        text = inv.terminal_report([snap], self.apps, self.catalog, width=60)
+        self.assertTrue(all(len(line) <= 60 for line in text.splitlines()))
+        self.assertIn("sample?[31m", text)
+        self.assertNotIn(chr(27), text)
+        color = inv.terminal_report([snap], self.apps, self.catalog, width=60, color=True)
+        self.assertIn(chr(27) + "[1;36m", color)
+        self.assertEqual(re.sub(r"\x1b\[[0-9;]+m", "", color), text)
+
+    def test_terminal_cli_reuses_snapshot_without_collection(self):
+        snap = self.collect()
+        out = self.root / "saved"
+        inv.report([snap], self.apps, self.catalog, out, width=100, color=True)
+        saved = (out / "report.txt").read_text()
+        self.assertIn("HPC SOFTWARE INVENTORY", saved)
+        self.assertNotIn(chr(27), saved)
+        capture = io.StringIO()
+        with patch.object(inv, "collect", side_effect=AssertionError("unexpected collection")), \
+             patch.object(inv, "remote", side_effect=AssertionError("unexpected SSH")), \
+             patch.object(sys, "argv", ["inventory.py", "terminal", str(out), "--width", "100", "--color", "never"]), \
+             contextlib.redirect_stdout(capture):
+            self.assertEqual(inv.main(), 0)
+        self.assertEqual(capture.getvalue(), saved)
+
+    def test_terminal_default_and_no_terminal_flag(self):
+        for flags in ([], ["--no-terminal"]):
+            out = self.root / ("quiet" if flags else "normal")
+            capture = io.StringIO()
+            argv = ["inventory.py", "local", "--system", "test", "--module-init", str(self.init),
+                    "--out", str(out), "--color", "never"] + flags
+            with patch.object(sys, "argv", argv), contextlib.redirect_stdout(capture):
+                self.assertEqual(inv.main(), 0)
+            displayed = capture.getvalue()
+            self.assertEqual("HPC SOFTWARE INVENTORY" in displayed, not flags)
+            self.assertTrue((out / "report.txt").exists())
+            self.assertTrue((out / "report.html").exists())
+
+    def test_terminal_failure_and_hierarchy_only(self):
+        snap = self.collect(spider=True)
+        nohost = inv.failed("offline", "ssh_timeout", self.apps)
+        text = inv.terminal_report([snap, nohost], self.apps, self.catalog)
+        self.assertIn("[HIERARCHY ONLY]", text)
+        self.assertIn("not visible in current module context", text)
+        self.assertIn("SYSTEM offline", text)
+        self.assertIn("ssh_timeout", text)
+        self.assertNotIn("uninstalled", text)
 
     def test_generic_versions_and_unrecognized(self):
         self.assertEqual(inv.release_key("1.2.0", "numeric"), (1, 2))
