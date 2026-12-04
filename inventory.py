@@ -1,0 +1,818 @@
+#!/usr/bin/env python3
+"""Targeted, read-only HPC application module inventory (Python 3.9+)."""
+import argparse
+import csv
+import datetime as dt
+import hashlib
+import html
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import subprocess
+import sys
+import xml.etree.ElementTree as ET
+
+SCHEMA = 1
+FRAME = "HPC_SOFTWARE_INVENTORY_JSON:"
+HERE = Path(__file__).resolve().parent
+NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.+/@=-]*$")
+SYSTEM = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+HOST = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.@-]*$")
+MAX_FILE = 2 * 1024 * 1024
+BOOTSTRAP = r'''
+export LC_ALL=C
+export LMOD_COLORIZE=no
+if ! type module >/dev/null 2>&1; then
+    if [ -n "$INV_MODULE_INIT" ]; then
+        [ -r "$INV_MODULE_INIT" ] && . "$INV_MODULE_INIT"
+    else
+        for init in /etc/profile.d/modules.sh /etc/profile.d/lmod.sh /usr/share/lmod/lmod/init/bash /usr/share/Modules/init/bash /usr/share/modules/init/bash; do
+            if [ -r "$init" ]; then . "$init"; fi
+            if type module >/dev/null 2>&1; then break; fi
+        done
+    fi
+fi
+type module >/dev/null 2>&1 || exit 79
+'''
+RESOLVE = r'''
+name=$1; shift
+for exe in "$@"; do
+    printf 'INV_BEFORE\t%s\t%s\n' "$exe" "$(type -P -- "$exe" || true)"
+done
+for var in $INV_ROOT_VARS; do
+    printf 'INV_ROOT_BEFORE\t%s\t%s\n' "$var" "${!var-}"
+done
+printf 'INV_LOADED_BEFORE\t%s\n' "${LOADEDMODULES:-}"
+module load "$name" >&2 || exit 80
+printf 'INV_LOADED_AFTER\t%s\n' "${LOADEDMODULES:-}"
+for exe in "$@"; do
+    printf 'INV_AFTER\t%s\t%s\n' "$exe" "$(type -P -- "$exe" || true)"
+done
+for var in $INV_ROOT_VARS; do
+    printf 'INV_ROOT\t%s\t%s\n' "$var" "${!var-}"
+done
+'''
+
+def now():
+    return dt.datetime.now(dt.timezone.utc).isoformat()
+
+
+def read_json(path):
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def write_json(path, obj):
+    Path(path).write_text(json.dumps(obj, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def module_call(args, init, timeout, script=None, root_vars=()):
+    env = dict(os.environ, INV_MODULE_INIT=init or "", INV_ROOT_VARS=" ".join(root_vars))
+    try:
+        run = subprocess.run(
+            ["bash", "-c", BOOTSTRAP + (script or '\nmodule "$@"'), "inventory", *args],
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, errors="replace", timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return "timeout", ""
+    except OSError:
+        return "shell_error", ""
+    status = {0: "ok", 79: "module_unavailable", 80: "load_failed"}.get(run.returncode, "command_failed")
+    return status, run.stdout
+
+
+def parse_avail(output, aliases):
+    """Parse terse Lmod/Tcl listings, preserving modulepath and alias target."""
+    keys = {a.casefold() for a in aliases}
+    directory = None
+    entries = {}
+    for line in output.splitlines():
+        line = line.strip()
+        if line.startswith("/") and line.endswith(":"):
+            directory = line[:-1]
+            continue
+        if not line or line.startswith(("-", "Where ", "Key:", "ERROR", "WARNING")):
+            continue
+        # Terse output normally one token, with optional default/tag annotation.
+        # Lmod module aliases use name(@target); Tcl may use name(default).
+        match = re.fullmatch(r"([^\s()<>]+)(?:\s*\(([^)]*)\))?(?:\s*<[^>]*>)*(?:\s*\[[^]]*\])?", line)
+        if not match:
+            continue
+        name, tag = match.groups()
+        if name.endswith("/") or not NAME.fullmatch(name):
+            continue
+        if name.split("/")[0].casefold() not in keys:
+            continue
+        entry = entries.setdefault(name, {"module": name, "listed_modulepaths": [], "alias_targets": [], "availability": "visible"})
+        if directory and directory not in entry["listed_modulepaths"]:
+            entry["listed_modulepaths"].append(directory)
+        if tag and tag.startswith("@") and NAME.fullmatch(tag[1:]) and tag[1:] not in entry["alias_targets"]:
+            entry["alias_targets"].append(tag[1:])
+    return entries
+
+
+def file_info(path):
+    if not path:
+        return {}
+    path = str(path)
+    result = {"path": path, "realpath": os.path.realpath(path), "is_symlink": os.path.islink(path)}
+    if result["is_symlink"]:
+        try:
+            result["link_target"] = os.readlink(path)
+        except OSError:
+            pass
+    try:
+        stat = os.stat(path)
+        result.update(size=stat.st_size, mtime_ns=stat.st_mtime_ns)
+        if os.path.isfile(path) and stat.st_size <= MAX_FILE:
+            with open(path, "rb") as f:
+                result["sha256"] = hashlib.sha256(f.read(MAX_FILE + 1)).hexdigest()
+    except OSError:
+        result["unreadable"] = True
+    return result
+
+
+def show_path(text):
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("/") and line.endswith(":"):
+            return line[:-1]
+    return None
+
+
+def show_paths(text, root_variables):
+    """Extract resolved literal PATH/root directives, not arbitrary env values."""
+    roots = set(root_variables)
+    path_dirs, root_dirs = [], []
+    for line in text.splitlines():
+        lua = re.match(r'^\s*(prepend_path|append_path|setenv|pushenv)\s*\(\s*["\']([^"\']+)["\']\s*,\s*["\']([^"\']+)["\']', line)
+        if lua:
+            operation, key, value = lua.groups()
+        else:
+            try:
+                parts = shlex.split(line)
+            except ValueError:
+                continue
+            if len(parts) < 3:
+                continue
+            operation, key, value = parts[:3]
+        if operation not in ("prepend_path", "append_path", "prepend-path", "append-path", "setenv", "pushenv"):
+            continue
+        if key != "PATH" and key not in roots:
+            continue
+        target = path_dirs if key == "PATH" else root_dirs
+        for p in value.strip("{}").split(":"):
+            if p.startswith("/") and not any(c in p for c in ("$", "\x00", "\n")) and p not in target:
+                target.append(p)
+    return path_dirs, root_dirs
+
+
+def listed_files(entry):
+    paths = []
+    for directory in entry["listed_modulepaths"]:
+        candidate = os.path.join(directory, entry["module"])
+        for path in (candidate, candidate + ".lua"):
+            if os.path.isfile(path) or os.path.islink(path):
+                paths.append(file_info(path))
+    return paths
+
+
+def executables_at(dirs, names):
+    found = []
+    for directory in dirs:
+        for name in names:
+            path = os.path.join(directory, name)
+            if os.path.isfile(path) and os.access(path, os.X_OK):
+                found.append(dict(file_info(path), executable=name, evidence="module_show_path"))
+    return found
+
+
+def resolve_module(name, app, init, timeout):
+    status, output = module_call([name, *app["executables"]], init, timeout, RESOLVE, app.get("root_variables", []))
+    before, after, loaded_before, loaded_after, roots, root_before = {}, {}, [], [], [], {}
+    for line in output.splitlines():
+        parts = line.split("\t")
+        if len(parts) == 3 and parts[0] in ("INV_BEFORE", "INV_AFTER"):
+            (before if parts[0] == "INV_BEFORE" else after)[parts[1]] = parts[2]
+        elif len(parts) == 3 and parts[0] == "INV_ROOT_BEFORE":
+            root_before[parts[1]] = parts[2]
+        elif len(parts) == 3 and parts[0] == "INV_ROOT" and parts[2].startswith("/") and parts[2] != root_before.get(parts[1]):
+            roots.append(dict(file_info(parts[2]), variable=parts[1]))
+        elif len(parts) == 2 and parts[0] == "INV_LOADED_BEFORE":
+            loaded_before = parts[1].split(":")
+        elif len(parts) == 2 and parts[0] == "INV_LOADED_AFTER":
+            loaded_after = parts[1].split(":")
+    result = []
+    if status == "ok":
+        for exe, path in after.items():
+            if path.startswith("/") and os.path.isfile(path):
+                changed = path != before.get(exe)
+                result.append(dict(file_info(path), executable=exe,
+                                   evidence="loaded_path_changed" if changed else "preexisting_path",
+                                   before=before.get(exe) or None))
+    return {"status": status, "executables": result, "roots": roots if status == "ok" else [],
+            "matching_loaded_labels": [m for m in loaded_after if m.split("/")[0].casefold() == name.split("/")[0].casefold()],
+            "already_loaded": name in loaded_before}
+
+
+def release_key(value, scheme):
+    if not value:
+        return None
+    if scheme == "matlab":
+        m = re.search(r"(?<![0-9])R?(20\d{2})([ab])(?![a-z])", value, re.I)
+        return (int(m[1]), "ab".index(m[2].lower())) if m else None
+    if scheme == "tecplot":
+        m = re.search(r"(?<![0-9])(20\d{2})[ _.-]*R[ _.-]*(\d+)", value, re.I)
+        return (int(m[1]), int(m[2])) if m else None
+    if scheme == "numeric":
+        m = re.fullmatch(r"v?(\d+(?:\.\d+)*)(?:/)?", value, re.I)
+        if m:
+            parts = [int(x) for x in m[1].split(".")]
+            while len(parts) > 1 and parts[-1] == 0:
+                parts.pop()
+            return tuple(parts)
+    return None
+
+
+def matlab_metadata_candidates(roots):
+    candidates, seen = [], set()
+    for root in roots:
+        path = Path(root) / "VersionInfo.xml"
+        canonical = os.path.realpath(path)
+        if canonical in seen:
+            continue
+        seen.add(canonical)
+        try:
+            if not path.is_file() or path.stat().st_size > MAX_FILE:
+                continue
+            raw = path.read_bytes()
+            if b"<!DOCTYPE" in raw.upper() or b"<!ENTITY" in raw.upper():
+                continue
+            doc = ET.fromstring(raw)
+            data = {e.tag.split("}")[-1].lower(): (e.text or "").strip() for e in doc.iter()}
+            release = data.get("release")
+            if release:
+                candidates.append({"release": release, "version": data.get("version"),
+                                   "description": (data.get("description") or "")[:200],
+                                   "file": file_info(path)})
+        except (OSError, ET.ParseError):
+            continue
+    return candidates
+
+
+def collect(system, applications, module_init="", resolve=False, spider=False, timeout=30):
+    result = {"schema": SCHEMA, "system": system, "collected_at": now(), "status": "ok",
+              "scope": "current module environment", "resolution_enabled": resolve, "applications": {}}
+    status, output = module_call(["-t", "avail"], module_init, timeout)
+    result["status"] = status
+    spider_status, spider_output = ("not_requested", "")
+    if spider and status == "ok":
+        spider_status, spider_output = module_call(["-t", "spider"], module_init, timeout)
+        result["spider_requested"] = True
+    for app_id, app in applications.items():
+        app_result = {"records": [], "discovery_status": status, "defaults": [], "spider_status": "not_requested"}
+        result["applications"][app_id] = app_result
+        if status != "ok":
+            continue
+        entries = parse_avail(output, app["module_names"])
+        if spider:
+            if spider_status == "ok":
+                for name, entry in parse_avail(spider_output, app["module_names"]).items():
+                    if name not in entries:
+                        entry["availability"] = "spider_only"
+                        entries[name] = entry
+            app_result["spider_status"] = "ok" if spider_status == "ok" else "partial_or_unsupported"
+        visible = sorted({name.split("/")[0] for name, e in entries.items() if e["availability"] == "visible"})
+        for base in visible:
+            s, raw = module_call(["show", base], module_init, timeout)
+            path = show_path(raw) if s == "ok" else None
+            app_result["defaults"].append({"name": base, "status": s, "modulefile": file_info(path)})
+        for name, entry in sorted(entries.items()):
+            item = dict(entry)
+            app_result["records"].append(item)
+            item["module_version"] = name.split("/", 1)[1] if "/" in name else ""
+            if entry["availability"] != "visible":
+                item["show_status"] = "not_visible"
+                continue
+            s, raw = module_call(["show", name], module_init, timeout)
+            item["show_status"] = s
+            item["listed_files"] = listed_files(entry)
+            item["modulefile"] = file_info(show_path(raw)) if s == "ok" else {}
+            item["default_for"] = [
+                d["name"] for d in app_result["defaults"]
+                if item["modulefile"].get("path") and d["modulefile"].get("path") == item["modulefile"]["path"]
+            ]
+            paths, roots = show_paths(raw, app.get("root_variables", [])) if s == "ok" else ([], [])
+            item["path_dirs"] = paths
+            item["declared_roots"] = [file_info(p) for p in roots]
+            exe = executables_at(paths + [os.path.join(r, "bin") for r in roots], app["executables"])
+            item["executables"] = exe
+            if resolve:
+                item["resolution"] = resolve_module(name, app, module_init, timeout)
+            candidates = list(roots) + [r["path"] for r in item.get("resolution", {}).get("roots", [])]
+            for e in exe + item.get("resolution", {}).get("executables", []):
+                if e["evidence"] == "preexisting_path":
+                    continue
+                for p in (e["path"], e["realpath"]):
+                    parent = Path(p).parent
+                    if parent.name == "bin":
+                        candidates.append(str(parent.parent))
+            item["install_roots"] = [file_info(p) for p in dict.fromkeys(candidates)]
+            if app.get("version_scheme") == "matlab":
+                metadata = matlab_metadata_candidates(candidates)
+                item["product_metadata_candidates"] = metadata
+                item["product_metadata"] = metadata[0] if metadata else {}
+    return result
+
+
+def release_observation(record, app):
+    scheme = app.get("version_scheme", "numeric")
+    label = release_key(record.get("module_version"), scheme)
+    metadata = release_key(record.get("product_metadata", {}).get("release"), scheme)
+    hints = set()
+    for evidence in record.get("install_roots", []) + record.get("executables", []) + record.get("resolution", {}).get("executables", []):
+        if evidence.get("evidence") == "preexisting_path":
+            continue
+        key = release_key(evidence.get("realpath"), scheme) if scheme != "numeric" else None
+        if key:
+            hints.add(key)
+    path_hint = next(iter(hints)) if len(hints) == 1 else None
+    actual = metadata or path_hint
+    source = "product_metadata" if metadata else "install_path_hint" if path_hint else "module_label" if label else "unknown"
+    observed = actual or label
+    candidates = record.get("product_metadata_candidates", [])
+    metadata_keys = {release_key(m.get("release"), scheme) for m in candidates if m.get("release")}
+    mismatch = bool(label and actual and label != actual) or len(hints) > 1 or bool(metadata and path_hint and metadata != path_hint) or len(metadata_keys) > 1
+    return observed, source, mismatch
+
+
+def compare_release(record, app):
+    target = release_key(app.get("latest_release"), app.get("version_scheme", "numeric"))
+    observed, source, mismatch = release_observation(record, app)
+    if record.get("availability") != "visible":
+        status = "not_visible"
+    elif record.get("show_status") != "ok" or not record.get("modulefile", {}).get("path"):
+        status = "inspection_incomplete"
+    elif mismatch:
+        status = "version_evidence_conflict"
+    elif not target or not observed:
+        status = "unknown"
+    else:
+        status = "matches_release" if observed == target else "older_release" if observed < target else "newer_than_baseline"
+    return status, source
+
+
+def maintenance_number(value, scheme):
+    """Only recognize an explicit update/MR number, never infer it from a release."""
+    if not value or re.search(r"pre[ _-]?release|beta", value, re.I):
+        return None
+    if scheme == "matlab":
+        m = re.search(r"(?<![a-z])update[ _.-]*(\d+)(?![0-9])", value, re.I)
+    elif scheme == "tecplot":
+        m = re.search(r"(?<![a-z])(?:maintenance[ _.-]*release|mr)[ _.-]*(\d+)(?![0-9])", value, re.I)
+    else:
+        return None
+    return int(m[1]) if m else None
+
+
+def format_release(key, scheme):
+    if key is None:
+        return None
+    if scheme == "matlab":
+        return f"R{key[0]}{'ab'[key[1]]}"
+    if scheme == "tecplot":
+        return f"{key[0]} R{key[1]}"
+    return ".".join(map(str, key))
+
+
+def maintenance_assessment(record, app, release_status):
+    scheme = app.get("version_scheme", "numeric")
+    key, source, _ = release_observation(record, app)
+    observed_release = format_release(key, scheme)
+    catalog_entry = next((v for k, v in app.get("maintenance", {}).items()
+                          if release_key(k, scheme) == key and key is not None), {})
+    target = catalog_entry.get("latest_update")
+    target_build = catalog_entry.get("latest_build")
+    metadata = record.get("product_metadata", {})
+    observed = maintenance_number(metadata.get("description"), scheme)
+    evidence = "product_metadata" if observed is not None else "unknown"
+    candidates = record.get("product_metadata_candidates", []) or ([metadata] if metadata else [])
+    metadata_values = {maintenance_number(m.get("description"), scheme) for m in candidates}
+    metadata_builds = {m.get("version") for m in candidates if m.get("version")}
+    hints = set()
+    label = record.get("module_version", "")
+    label_update = maintenance_number(label, scheme)
+    if label_update is not None and release_key(label, scheme) == key:
+        hints.add((label_update, "module_label"))
+    for item in record.get("install_roots", []) + record.get("executables", []) + record.get("resolution", {}).get("executables", []):
+        if item.get("evidence") == "preexisting_path":
+            continue
+        path = item.get("realpath", "")
+        value = maintenance_number(path, scheme)
+        if value is not None and release_key(path, scheme) == key:
+            hints.add((value, "install_path_hint"))
+    hint_values = {n for n, _ in hints}
+    conflict = (len(metadata_values) > 1 or len(metadata_builds) > 1 or len(hint_values) > 1
+                or (observed is not None and bool(hint_values - {observed})))
+    if observed is None and len(hint_values) == 1:
+        observed = next(iter(hint_values))
+        evidence = "install_path_hint" if (observed, "install_path_hint") in hints else "module_label"
+    if release_status in ("not_visible", "inspection_incomplete", "version_evidence_conflict"):
+        status = "release_not_resolved"
+    elif conflict:
+        status = "update_evidence_conflict"
+    elif target is None:
+        status = "target_not_verified"
+    elif observed is None:
+        status = "installed_update_unknown"
+    else:
+        status = "matches_reviewed_update" if observed == target else "older_reviewed_update" if observed < target else "newer_than_reviewed_update"
+    installed_build = metadata.get("version")
+    if release_status in ("not_visible", "inspection_incomplete", "version_evidence_conflict") or conflict:
+        build_status = "evidence_unresolved"
+    elif not target_build:
+        build_status = "target_build_not_verified"
+    elif not installed_build:
+        build_status = "installed_build_unknown"
+    else:
+        build_status = "matches_reviewed_build" if installed_build == target_build else "differs_from_reviewed_build"
+    return {"observed_release": observed_release, "installed_update": observed,
+            "latest_build_for_release": target_build, "build_status": build_status,
+            "update_evidence": evidence, "latest_update_for_release": target,
+            "maintenance_status": status, "maintenance_reviewed": catalog_entry.get("reviewed"),
+            "maintenance_source": catalog_entry.get("source") or app.get("maintenance_source")}
+
+
+def failed(system, status, applications):
+    return {"schema": SCHEMA, "system": system, "collected_at": now(), "status": status,
+            "applications": {a: {"records": [], "discovery_status": status} for a in applications}}
+
+
+def remote(system, site, applications, args):
+    host = site["host"]
+    username = site.get("username")
+    if username and "@" not in host:
+        if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", username):
+            raise ValueError("Invalid username for " + system)
+        host = username + "@" + host
+    python = site.get("python", "python3")
+    if not HOST.fullmatch(host) or not re.fullmatch(r"(?:/[A-Za-z0-9_.+/@-]+|[A-Za-z0-9][A-Za-z0-9_.+@-]*)", python):
+        raise ValueError("Invalid host alias or Python executable for " + system)
+    config = {"system": system, "applications": applications, "module_init": site.get("module_init", ""),
+              "resolve": args.resolve, "spider": args.spider, "timeout": args.module_timeout}
+    command = shlex.quote(python) + " - _probe " + shlex.quote(json.dumps(config, separators=(",", ":")))
+    ssh = ["ssh", "-T", "-o", "ConnectTimeout=15", "-o", "StrictHostKeyChecking=yes"]
+    if not args.interactive:
+        ssh += ["-o", "BatchMode=yes"]
+    ssh += [host, command]
+    try:
+        run = subprocess.run(ssh, input=Path(__file__).read_text(encoding="utf-8"),
+                             stdout=subprocess.PIPE, stderr=None if args.interactive else subprocess.PIPE,
+                             text=True, errors="replace", timeout=args.host_timeout)
+    except subprocess.TimeoutExpired:
+        return failed(system, "ssh_timeout", applications)
+    except OSError:
+        return failed(system, "ssh_unavailable", applications)
+    if run.returncode:
+        return failed(system, "ssh_or_remote_command_failed", applications)
+    frames = [x[len(FRAME):] for x in run.stdout.splitlines() if x.startswith(FRAME)]
+    try:
+        result = json.loads(frames[0]) if len(frames) == 1 else None
+        if not result or result.get("schema") != SCHEMA or result.get("system") != system:
+            raise ValueError()
+        return result
+    except (ValueError, TypeError, AttributeError):
+        return failed(system, "invalid_remote_response", applications)
+
+
+def rows(snapshots, apps):
+    for snap in snapshots:
+        for app_id, app in apps.items():
+            observed = snap.get("applications", {}).get(app_id)
+            if not observed:
+                yield {"system": snap["system"], "site": snap.get("site"), "application": app_id, "status": "not_collected", "latest_release": app.get("latest_release")}
+                continue
+            if not observed["records"]:
+                status = "not_visible" if observed["discovery_status"] == "ok" else observed["discovery_status"]
+                if status == "not_visible" and observed.get("spider_status") == "partial_or_unsupported":
+                    status = "not_visible_spider_incomplete"
+                yield {"system": snap["system"], "site": snap.get("site"), "application": app_id, "status": status, "latest_release": app.get("latest_release")}
+            for r in observed["records"]:
+                status, source = compare_release(r, app)
+                resolved = r.get("resolution", {}).get("executables", [])
+                executable_records = r.get("executables", []) + [p for p in resolved if p["evidence"] != "preexisting_path"]
+                yield {
+                    "system": snap["system"], "site": snap.get("site"), "application": app_id, "module": r["module"],
+                    **maintenance_assessment(r, app, status),
+                    "module_version": r["module_version"], "latest_release": app.get("latest_release"),
+                    "status": status, "release_evidence": source, "availability": r["availability"],
+                    "default_for": "; ".join(r.get("default_for", [])),
+                    "modulefile": r.get("modulefile", {}).get("path"),
+                    "modulefile_realpath": r.get("modulefile", {}).get("realpath"),
+                    "modulefile_sha256": r.get("modulefile", {}).get("sha256"),
+                    "listed_modulepaths": "; ".join(r.get("listed_modulepaths", [])),
+                    "path_dirs": "; ".join(r.get("path_dirs", [])),
+                    "alias_targets": "; ".join(r.get("alias_targets", [])),
+                    "install_roots": "; ".join(dict.fromkeys(p["path"] for p in r.get("install_roots", []))),
+                    "install_realpaths": "; ".join(dict.fromkeys(p["realpath"] for p in r.get("install_roots", []))),
+                    "executables": "; ".join(dict.fromkeys(p["path"] for p in executable_records)),
+                    "executable_realpaths": "; ".join(dict.fromkeys(p["realpath"] for p in executable_records)),
+                    "preexisting_executables": "; ".join(dict.fromkeys(p["path"] for p in resolved if p["evidence"] == "preexisting_path")),
+                    "product_release": r.get("product_metadata", {}).get("release"),
+                    "product_version": r.get("product_metadata", {}).get("version"),
+                    "product_description": r.get("product_metadata", {}).get("description"),
+                    "show_status": r.get("show_status"), "resolution_status": r.get("resolution", {}).get("status", "not_requested"),
+                }
+
+
+def md_cell(x):
+    return str("—" if x is None or x == "" else x).replace("|", "\\|").replace("\n", " ")
+
+
+def summary_rows(snapshots, apps, records):
+    summary = []
+    for snap in snapshots:
+        for app_id, app in apps.items():
+            data = snap.get("applications", {}).get(app_id, {})
+            subset = [r for r in records if r["system"] == snap["system"] and r["application"] == app_id]
+            visible = [r for r in subset if r.get("availability") == "visible"]
+            states = {r["status"] for r in visible}
+            maintenance = {r.get("maintenance_status") for r in visible}
+            default = [r for r in visible if r.get("default_for")]
+            defaults = list(dict.fromkeys(r["module"] + ": " + r["status"] for r in default))
+            if not visible:
+                review = "No visible module" if data.get("discovery_status") == "ok" else "Not collected / discovery failed"
+            elif states == {"older_release"}:
+                review = "Only older release families indicated"
+            elif states == {"newer_than_baseline"}:
+                review = "Refresh vendor baseline"
+            elif "matches_release" in states:
+                review = "Target release indicated"
+            else:
+                review = "Review incomplete or conflicting evidence"
+            if "older_reviewed_update" in maintenance:
+                review += "; older maintenance level indicated"
+            if "update_evidence_conflict" in maintenance:
+                review += "; conflicting update evidence"
+            if maintenance & {"target_not_verified", "installed_update_unknown", "release_not_resolved"}:
+                review += "; maintenance not fully verified"
+            if any(r["status"] == "older_release" for r in default) and "matches_release" in states:
+                review += "; default differs from vendor release"
+            summary.append({"system": snap["system"], "site": snap.get("site"), "application": app_id,
+                            "target_release": app.get("latest_release"), "visible_modules": len(visible),
+                            "defaults": "; ".join(defaults), "review": review})
+    return summary
+
+
+def html_report(records, summary, apps, catalog, snapshots):
+    def esc(value):
+        return html.escape(str("—" if value is None or value == "" else value), quote=True)
+
+    def badge(value):
+        tone = ("good" if value in ("matches_release", "matches_reviewed_update")
+                else "warn" if value in ("older_release", "older_reviewed_update", "version_evidence_conflict", "update_evidence_conflict")
+                else "neutral")
+        return f'<span class="badge {tone}">{esc(value)}</span>'
+
+    def table(headings, body):
+        return ('<div class="table-wrap"><table><thead><tr>' +
+                "".join(f"<th>{esc(h)}</th>" for h in headings) +
+                "</tr></thead><tbody>" + "".join("<tr>" + "".join(f"<td>{v}</td>" for v in row) + "</tr>" for row in body) +
+                "</tbody></table></div>")
+
+    visible = [r for r in records if r.get("availability") == "visible"]
+    metrics = [("Systems", len(snapshots)), ("Completed", sum(s["status"] == "ok" for s in snapshots)),
+               ("Visible modules", len(visible)), ("Older release families", sum(r["status"] == "older_release" for r in visible)),
+               ("Older maintenance indications", sum(r.get("maintenance_status") == "older_reviewed_update" for r in visible))]
+    cards = "".join(f'<div class="metric"><span>{esc(k)}</span><strong>{esc(v)}</strong></div>' for k,v in metrics)
+    sources = []
+    for app in apps.values():
+        url = app.get("source", "")
+        link = f'<a href="{esc(url)}">Release source</a>' if url.startswith("https://") else esc(url)
+        sources.append([esc(app.get("display")), esc(app.get("latest_release")), link])
+    summaries = [[esc(r.get(k)) for k in ("system","site","application","target_release","visible_modules","defaults","review")] for r in summary]
+    details = []
+    detail_keys = ("module_version", "default_for", "modulefile", "modulefile_realpath", "modulefile_sha256",
+                   "listed_modulepaths", "alias_targets", "install_roots", "install_realpaths", "executables", "executable_realpaths",
+                   "preexisting_executables", "product_release", "product_version", "product_description", "show_status", "resolution_status",
+                   "latest_build_for_release", "build_status", "maintenance_reviewed", "maintenance_source")
+    for r in records:
+        evidence = "<details><summary>Paths &amp; evidence</summary><dl>" + "".join(f"<dt>{esc(k.replace('_',' '))}</dt><dd>{esc(r.get(k))}</dd>" for k in detail_keys) + "</dl></details>"
+        details.append([esc(r.get("system")), esc(r.get("application")), esc(r.get("module")), esc(r.get("observed_release")),
+                        badge(r.get("status")), esc(r.get("release_evidence")), esc(r.get("product_version")), esc(r.get("installed_update")), esc(r.get("latest_update_for_release")),
+                        badge(r.get("maintenance_status")), esc(r.get("update_evidence")), evidence])
+    return """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>HPC software inventory</title><style>
+:root{font-family:system-ui,-apple-system,sans-serif;color:#172535;background:#f2f5f8}
+body{margin:0}main{max-width:1500px;margin:auto;padding:28px}header{border-bottom:3px solid #146e79;padding-bottom:18px;margin-bottom:22px}
+h1{font-size:30px;margin:0 0 6px}h2{font-size:20px;margin:28px 0 12px}p{color:#526170;line-height:1.5}
+.metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px}.metric{background:white;border:1px solid #dce4eb;border-radius:10px;padding:16px;display:flex;flex-direction:column;gap:8px}.metric span{font-size:13px;color:#526170}.metric strong{font-size:28px}
+.table-wrap{overflow:auto;background:white;border:1px solid #dce4eb;border-radius:10px}table{border-collapse:collapse;width:100%;font-size:13px}
+th{text-align:left;background:#e7eff4;color:#284454;font-size:12px;padding:12px;vertical-align:top}td{padding:12px;vertical-align:top;border-bottom:1px solid #e5ebef;overflow-wrap:anywhere}tr:last-child td{border-bottom:none}
+.badge{display:inline-block;border-radius:5px;padding:4px 7px;font-size:11px;font-weight:650;overflow-wrap:anywhere}.good{background:#d9ede7;color:#12594e}.warn{background:#fff0d5;color:#8c4e17}.neutral{background:#e9eef4;color:#4c6074}
+details{min-width:120px}summary{cursor:pointer;color:#146e79;font-weight:600}dl{margin:10px 0}dt{font-size:11px;text-transform:uppercase;font-weight:700;color:#526170}dd{margin:2px 0 10px;max-width:460px;white-space:pre-wrap;overflow-wrap:anywhere}a{color:#146e79}
+@media print{body{background:white}main{padding:10px}.table-wrap{overflow:visible}table{font-size:10px}.metric{padding:8px}}
+</style></head><body><main><header><h1>HPC software inventory</h1><p>Cross-system application release and maintenance evidence · Catalog reviewed """ + esc(catalog.get("reviewed")) + "</p></header>" + (
+        '<div class="metrics">' + cards + '</div><p>Release and maintenance indicators are not patch or security certification. Labels and path hints are provisional; unknowns require review.</p>'
+        + "<h2>Vendor release baseline</h2>" + table(["Application", "Latest release family", "Source"], sources)
+        + "<h2>System review</h2>" + table(["System", "Site", "Application", "Target release", "Visible modules", "Default release evidence", "Review"], summaries)
+        + "<h2>Module and installation evidence</h2>" + table(["System", "Application", "Module", "Observed release", "Release comparison", "Release evidence", "Installed build", "Installed update", "Reviewed update for release", "Maintenance comparison", "Update evidence", "Details"], details)
+        + "<p>Full exports: inventory.csv · assessment.json · snapshot.json. Missing visible modules do not prove absence.</p></main></body></html>")
+
+
+def report(snapshots, apps, catalog, dest):
+    dest = Path(dest)
+    dest.mkdir(parents=True, exist_ok=True)
+    fields = ("system site application module module_version latest_release status release_evidence observed_release installed_update update_evidence latest_update_for_release latest_build_for_release build_status maintenance_status maintenance_reviewed maintenance_source availability default_for modulefile modulefile_realpath modulefile_sha256 listed_modulepaths path_dirs alias_targets install_roots install_realpaths executables executable_realpaths preexisting_executables product_release product_version product_description show_status resolution_status").split()
+    records = list(rows(snapshots, apps))
+    summary = summary_rows(snapshots, apps, records)
+    with (dest / "inventory.csv").open("w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=fields)
+        writer.writeheader()
+        writer.writerows(records)
+    lines = ["# Application module inventory", "", "Vendor release baseline reviewed: " + catalog.get("reviewed", "unknown"), "",
+             "Comparison is to reviewed releases and maintenance levels, not a determination of patch/security compliance. Module labels and installation-path hints are provisional.", "",
+             "| Application | Vendor release | Source |", "|---|---|---|"]
+    for a in apps.values():
+        lines.append("| " + " | ".join(map(md_cell, [a.get("display"), a.get("latest_release"), a.get("source")])) + " |")
+    lines += ["", "## Cross-system review", "",
+              "| System | Application | Target release | Visible modules | Default release evidence | Review |",
+              "|---|---|---|---:|---|---|"]
+    for r in summary:
+        lines.append("| " + " | ".join(md_cell(r.get(k)) for k in ("system", "application", "target_release", "visible_modules", "defaults", "review")) + " |")
+    lines += ["", "## Module detail", "", "| System | Application | Module | Observed release | Release comparison | Release evidence | Installed update | Reviewed update | Maintenance comparison | Update evidence | Install path |",
+              "|---|---|---|---|---|---|---:|---:|---|---|---|"]
+    for r in records:
+        lines.append("| " + " | ".join(md_cell(r.get(f)) for f in ("system", "application", "module", "observed_release", "status", "release_evidence", "installed_update", "latest_update_for_release", "maintenance_status", "update_evidence", "install_realpaths")) + " |")
+    lines += ["", "See report.html for a browser-friendly review, inventory.csv for all paths, assessment.json for machine-readable comparisons, and snapshot.json for raw evidence. Missing visible modules do not prove software is absent."]
+    (dest / "report.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    (dest / "report.html").write_text(html_report(records, summary, apps, catalog, snapshots), encoding="utf-8")
+    write_json(dest / "assessment.json", {"schema": SCHEMA, "catalog_reviewed": catalog.get("reviewed"), "summary": summary, "records": records})
+    write_json(dest / "snapshot.json", {"schema": SCHEMA, "catalog": {"reviewed": catalog.get("reviewed"), "applications": apps}, "snapshots": snapshots})
+    print(dest / "report.html")
+    print(dest / "report.md")
+
+
+def load_snapshots(paths):
+    results = {}
+    for p in paths:
+        data = read_json(p)
+        for snap in data.get("snapshots", [data]):
+            if snap.get("schema") != SCHEMA or not isinstance(snap.get("applications"), dict):
+                raise ValueError("Unsupported snapshot: " + str(p))
+            if snap["system"] in results:
+                raise ValueError("Duplicate snapshot for " + snap["system"])
+            results[snap["system"]] = snap
+    return list(results.values())
+
+
+def fingerprint(record):
+    # Compare concrete evidence, not timestamps of collection or directory mtime.
+    def files(items):
+        return [{k: i.get(k) for k in ("path", "realpath", "link_target", "sha256", "size", "mtime_ns", "unreadable")} for i in items]
+    roots = [{k: i.get(k) for k in ("path", "realpath", "link_target", "unreadable")} for i in record.get("install_roots", [])]
+    return {"modulefile": files([record["modulefile"]]) if record.get("modulefile") else [],
+            "listed_files": files(record.get("listed_files", [])),
+            "alias_targets": record.get("alias_targets", []),
+            "default_for": record.get("default_for", []),
+            "install_roots": roots,
+            "executables": files(record.get("executables", [])),
+            "loaded_executables": files([e for e in record.get("resolution", {}).get("executables", []) if e["evidence"] != "preexisting_path"]),
+            "product_metadata": record.get("product_metadata", {}),
+            "product_metadata_candidates": record.get("product_metadata_candidates", [record["product_metadata"]] if record.get("product_metadata") else [])}
+
+
+def diff(before, after):
+    old = {s["system"]: s for s in before}
+    new = {s["system"]: s for s in after}
+    changes = []
+    for system in sorted(set(old) | set(new)):
+        a, b = old.get(system), new.get(system)
+        if not a or not b or a["status"] != "ok" or b["status"] != "ok":
+            changes.append({"system": system, "status": "not_comparable"})
+            continue
+        for app in sorted(set(a["applications"]) | set(b["applications"])):
+            x, y = a["applications"].get(app), b["applications"].get(app)
+            if not x or not y or x["discovery_status"] != "ok" or y["discovery_status"] != "ok" or a.get("resolution_enabled") != b.get("resolution_enabled") or a.get("spider_requested") != b.get("spider_requested") or x.get("spider_status") == "partial_or_unsupported" or y.get("spider_status") == "partial_or_unsupported":
+                changes.append({"system": system, "application": app, "status": "not_comparable"})
+                continue
+            left, right = ({r["module"]: r for r in z["records"]} for z in (x, y))
+            for module in sorted(set(left) | set(right)):
+                l, r = left.get(module), right.get(module)
+                item = {"system": system, "application": app, "module": module}
+                if not l:
+                    item["status"] = "newly_listed"
+                elif not r:
+                    item["status"] = "no_longer_listed"
+                elif l.get("show_status") != "ok" or r.get("show_status") != "ok" or (a.get("resolution_enabled") and (l.get("resolution", {}).get("status") != "ok" or r.get("resolution", {}).get("status") != "ok")):
+                    item["status"] = "inspection_incomplete"
+                else:
+                    m, n = fingerprint(l), fingerprint(r)
+                    fields = [k for k in m if m[k] != n[k]]
+                    item.update(status="evidence_changed" if fields else "no_observed_change",
+                                changed_fields=fields)
+                    if fields:
+                        item.update(before={k: m[k] for k in fields}, after={k: n[k] for k in fields})
+                changes.append(item)
+    return changes
+
+
+def select_apps(catalog, names):
+    apps = catalog["applications"]
+    if names:
+        apps = {a: apps[a] for a in names}
+    for app in apps.values():
+        for value in app["module_names"] + app["executables"]:
+            if not NAME.fullmatch(value) or "/" in value:
+                raise ValueError("Invalid application name or executable: " + value)
+        seen = set()
+        for release, entry in app.get("maintenance", {}).items():
+            key = release_key(release, app.get("version_scheme", "numeric"))
+            update = entry.get("latest_update")
+            if not key or key in seen or (update is not None and (type(update) is not int or update < 0)):
+                raise ValueError("Invalid maintenance target: " + release)
+            seen.add(key)
+        for value in app.get("root_variables", []):
+            if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", value):
+                raise ValueError("Invalid root variable: " + value)
+    return apps
+
+
+def parser():
+    p = argparse.ArgumentParser(description=__doc__)
+    sub = p.add_subparsers(dest="command", required=True)
+    for name in ("local", "collect", "fleet", "report"):
+        q = sub.add_parser(name)
+        q.add_argument("--catalog", default=str(HERE / "catalog.json"))
+        q.add_argument("--app", action="append", help="catalog application ID; repeat to select multiple")
+        q.add_argument("--out", required=True, help="local report directory")
+        if name != "report":
+            q.add_argument("--resolve", action="store_true", help="load selected modules in isolated child shells; never run apps")
+            q.add_argument("--spider", action="store_true", help="also discover Lmod hidden hierarchy names")
+            q.add_argument("--module-timeout", type=int, default=30)
+        if name == "local":
+            q.add_argument("--system", required=True)
+            q.add_argument("--module-init", default="")
+            q.add_argument("--site", help="optional descriptive center/site label in reports")
+        elif name in ("collect", "fleet"):
+            q.add_argument("--systems", default=str(HERE / "systems.json"), help="private JSON file with explicit SSH aliases; default systems.json next to the tool")
+            q.add_argument("--system", action="append", help="select configured system ID; repeat as needed")
+            q.add_argument("--interactive", action="store_true", help="allow normal SSH authentication prompts")
+            q.add_argument("--host-timeout", type=int, default=300)
+        else:
+            q.add_argument("snapshots", nargs="+")
+    q = sub.add_parser("diff")
+    q.add_argument("before")
+    q.add_argument("after")
+    q.add_argument("--out", required=True, help="JSON file for observed changes")
+    return p
+
+
+def main():
+    os.umask(0o077)
+    if len(sys.argv) == 3 and sys.argv[1] == "_probe":
+        print(FRAME + json.dumps(collect(**json.loads(sys.argv[2])), separators=(",", ":")))
+        return 0
+    args = parser().parse_args()
+    try:
+        if args.command == "diff":
+            changes = diff(load_snapshots([args.before]), load_snapshots([args.after]))
+            write_json(args.out, {"schema": SCHEMA, "changes": changes})
+            print(args.out)
+            return 0
+        catalog = read_json(args.catalog)
+        apps = select_apps(catalog, args.app)
+        if args.command == "local":
+            if not SYSTEM.fullmatch(args.system):
+                raise ValueError("Invalid system ID")
+            snaps = [collect(args.system, apps, args.module_init, args.resolve, args.spider, args.module_timeout)]
+            if args.site:
+                snaps[0]["site"] = args.site
+        elif args.command in ("collect", "fleet"):
+            config = read_json(args.systems)
+            systems = config["systems"]
+            defaults = config.get("defaults", {})
+            snaps = []
+            for system in args.system or systems:
+                if not SYSTEM.fullmatch(system):
+                    raise ValueError("Invalid system ID")
+                print("Collecting " + system + "...", file=sys.stderr)
+                site = {**defaults, **systems[system]}
+                snapshot = remote(system, site, apps, args)
+                if site.get("site"):
+                    snapshot["site"] = site["site"]
+                snaps.append(snapshot)
+        else:
+            snaps = load_snapshots(args.snapshots)
+        report(snaps, apps, catalog, args.out)
+        return 0 if all(s["status"] == "ok" for s in snaps) else 2
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        print("Inventory: " + str(exc), file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,2 +1,335 @@
-# hpc-software-inventory
-Read-only HPC application module inventory, release and maintenance tracking, and offline reports.
+# HPC software inventory
+
+**A targeted, read-only application inventory across HPC login systems.**
+Python 3.9+, Bash, and OpenSSH; no pip packages, scheduler jobs, admin rights,
+or remote software installation. The tool is standalone and designed for authorized HPC software inventory and maintenance review.
+
+## Quick start: pull and run on an HPC system
+
+On each system, use your normal approved network access and log in
+through your usual SSH/PuTTY session. The public repo can be cloned over HTTPS without GitHub credentials; use only your site's approved connectivity and transfer processes. No installation or Python environment
+creation is required.
+
+**If you already have the checkout on its main branch:**
+
+```bash
+cd /path/to/hpc-software-inventory
+git pull --ff-only
+```
+
+**If you do not have the checkout yet:**
+
+```bash
+git clone https://github.com/ray12514/hpc-software-inventory.git
+cd hpc-software-inventory
+```
+
+Confirm that Python 3.9 or newer is available and that your usual site
+module environment is initialized. Replace `cluster-a` with the system ID
+you are testing (for example, `cluster-b`, `cluster-c`, `cluster-d`, or `cluster-e`).
+
+```bash
+python3 --version
+python3 inventory.py local --system cluster-a --resolve --out reports/cluster-a
+cat reports/cluster-a/report.md
+```
+
+If you want to inspect only one application, add `--app matlab` or
+`--app tecplot`. For show-only collection (no module loading), omit
+`--resolve`. Preserve the generated snapshot if you plan to compare it
+against another system or a later installation.
+
+The local `--system` is only the report label for the current system, not a remote connection or hostname lookup. Use `--site` for an optional center label.
+
+To sweep multiple systems from one authorized login host instead, copy
+`systems.example.json` to `systems.json`, fill in your SSH aliases, and
+follow section 2 below. The controller does not need to be deployed
+separately on each reachable remote system.
+
+## 1. First run on one system
+
+In your usual site login session (PuTTY is fine), establish the normal
+application module environment the same way users do. Run from the checkout:
+
+```bash
+cd hpc-software-inventory
+python3 inventory.py local --system my-system --out reports/my-system
+```
+
+This uses `module -t avail` and `module show` for the configured applications.
+The collector uses non-login Bash children, preserving the inherited module
+context; it tries common Modules/Lmod initialization files if the module
+command is unavailable. Use `--module-init /path/to/site/modules-init.sh` if
+required. It does not purge/swap your programming environment.
+
+For a stronger mapping from modules to their executables and installation
+roots, optionally load **only** the selected application modules in independent
+child shells:
+
+```bash
+python3 inventory.py local --system my-system --resolve --out reports/my-system-resolved
+```
+
+Use `--resolve` with normal, trusted site modulefiles. Modulefiles can run
+site-defined hooks; although no MATLAB or Tecplot binary is launched and
+the parent environment is unchanged, module loading is not a sandbox.
+If a module requires another compiler or master module, establish that context
+yourself first. For Lmod, `--spider` additionally lists hierarchy names not
+visible in the active context. Such names are marked `spider_only` until they
+are visible and inspectable; no speculative prerequisite modules are loaded.
+
+## 2. Collect remotely from a central login/gateway
+
+When your normal SSH authentication permits host-to-host access, log in to
+the authorized gateway with PuTTY or your usual client. Run the controller on
+that gateway, not from PuTTY on Windows itself.
+
+```bash
+cd hpc-software-inventory
+cp systems.example.json systems.json
+```
+
+Edit the private `systems.json` with your approved SSH aliases or full login hostnames. A common username can be set once under `defaults` and overridden per system. `site` is an optional descriptive report label; it does not change the connection. For example (replace placeholders):
+
+```json
+{
+  "defaults": {"username": "your-login"},
+  "systems": {
+    "cluster-a": {"host": "your-cluster-a-alias", "site": "your-site"},
+    "cluster-b": {"host": "your-cluster-b-alias"},
+    "cluster-c": {"host": "your-cluster-c-alias"},
+    "cluster-d": {"host": "your-cluster-d-alias"},
+    "cluster-e": {"host": "your-cluster-e-alias", "username": "your-other-login"}
+  }
+}
+```
+
+If a host is already written as `user@hostname`, that user takes precedence. Omit the username (or set it to null for a site) to use the SSH configuration. Configured connection destinations, usernames and credentials are not recorded as report fields (observed paths can nevertheless contain identifying information). Each entry may specify optional `python` (e.g. `python3.9` or an absolute
+interpreter path) and `module_init` for a site with nonstandard initialization.
+Use your existing approved SSH configuration (including any required Kerberos,
+jump host or credential workflow). Verify connectivity and host keys through
+the normal approved SSH procedure before using the tool. It does not store
+credentials, forward agents, automate login prompts, or disable host-key
+validation.
+
+```bash
+# Rehearse one configured destination.
+python3 inventory.py fleet --systems systems.json --system cluster-a \
+    --out reports/cluster-a-first
+
+# Once all aliases work, collect from the explicit list sequentially.
+python3 inventory.py fleet --systems systems.json --resolve \
+    --out "reports/fleet-$(date +%Y%m%d-%H%M%S)"
+```
+
+`fleet` and the original `collect` command are equivalent. If `systems.json` is beside the script, omit `--systems`. The inventory runs sequentially in the configured order, reads evidence only, and makes no software changes.
+
+For ordinary interactive authentication requests, add `--interactive`. Use
+normal site-approved authentication; if it requires a remote terminal or an
+interactive module setup, collect locally on that site instead. No remote
+checkout is needed for this mode: the controller streams the collector script
+to the remote Python interpreter over SSH. Connection and command timeouts
+are bounded (default 300 seconds per host and 30 seconds per module command;
+override with `--host-timeout` or `--module-timeout`). Hosts are sequential
+so the load on shared login nodes stays small and errors do not block
+other hosts.
+
+## 3. If SSH between systems is restricted
+
+Run the `local` command independently inside each permitted site session.
+Bring back each `snapshot.json` through an approved file-transfer method and
+merge them on your controller (unique system IDs):
+
+```bash
+python3 inventory.py report --out reports/combined \
+    reports/cluster-a/snapshot.json reports/cluster-b/snapshot.json
+```
+
+The report operation is offline; it does not contact a cluster. Local and
+SSH collection have the same schema.
+
+## 4. Read the results
+
+Each output directory contains:
+
+| File | Purpose |
+| --- | --- |
+| `report.html` | Standalone, browser-friendly report with summary cards, cross-system review, release/update comparisons and expandable paths; no external assets |
+| `report.md` | Terminal-friendly system-by-application overview and module detail |
+| `inventory.csv` | One row per advertised module; paths, alias targets, product version/update metadata and status, filterable in a spreadsheet |
+| `assessment.json` | Computed system review and rows including observed release, installed update, reviewed update, build evidence, maintenance status and source |
+| `snapshot.json` | Raw structured evidence, comparator catalog, full path/symlink and file fingerprint records |
+
+The catalog is a maintained **release-family and maintenance baseline** checked against
+vendor sources on December 4, 2026:
+
+| Product | Latest release | Vendor announcement |
+| --- | --- | --- |
+| MATLAB | R2026b | [September 24, 2026](https://www.mathworks.com/company/newsroom/mathworks-introduces-release-2026b-of-matlab-and-simulink.html) |
+| Tecplot 360 | 2026 R1 | [November 12, 2026](https://tecplot.com/products/tecplot-360/new-in-tecplot-360/) |
+
+This does not certify the latest patch/update level. Check the vendor's
+maintenance release information and your site's approved version policy before
+deciding to replace software. MATLAB's root-level
+[`VersionInfo.xml`](https://www.mathworks.com/matlabcentral/answers/438125-how-can-i-determine-if-matlab-or-matlab-runtime-are-installed)
+provides the release, build version and update description without starting
+MATLAB or checking out a license. Multiple distinct metadata files are retained, and conflicting release or update/build evidence is flagged. The collector follows the modulefile and installation symlink to the canonical path, then checks only candidate install roots for this metadata. Tecplot release-family labels and paths
+are only hints until the maintenance build is confirmed through authoritative
+product metadata or an approved separate verification. Explicit update / maintenance release suffixes in module names or canonical paths are retained as hints, not independently verified build numbers. A bare release name is not proof of update 0.
+
+Evidence is separated into module labels, advertised aliases and modulepath
+entries, the active modulefile location from `module show`, canonical
+paths, symlink targets, declared install roots, executable candidates, and
+optionally independently loaded PATH/root observations. The tool preserves
+same-name entries in multiple modulepath directories as listed files; it
+queries the active winner, not every shadowed modulefile's contents.
+A default is resolved via the module system's unversioned name rather
+than assuming the newest spelling is the default.
+
+Status interpretation:
+
+- `matches_release`, `older_release`, `newer_than_baseline`: the observed
+  release-family comparison. See `release_evidence` for confidence:
+  `product_metadata`, `install_path_hint`, or `module_label`.
+- `version_evidence_conflict`: a label, path, or metadata disagrees; investigate.
+- `unknown`, `inspection_incomplete`, `not_visible`: no reliable comparison.
+  Missing from the current environment is not the same as uninstalled.
+- `module_unavailable`, `ssh_timeout`, `ssh_or_remote_command_failed`, etc.:
+  collection failed; not evidence that applications are absent.
+- A failed optional load is separate from static show evidence.
+  Executables already on PATH are marked as preexisting, not attributed
+  to the loaded application.
+
+### Release vs. maintenance updates
+
+The release-family comparison uses the latest vendor release. The separate
+maintenance comparison uses the reviewed target for the **observed release
+family** (e.g., R2025b Update 2 is compared against the R2025b update target,
+not an R2026b update number). The same principle applies to Tecplot 360
+Maintenance Release numbers.
+
+- `matches_reviewed_update`, `older_reviewed_update`, or
+  `newer_than_reviewed_update`: comparison of explicit update numbers,
+  qualified by `update_evidence`.
+- `target_not_verified`: no authoritative update target recorded in the catalog.
+- `installed_update_unknown`: known target, but no explicit installed update number.
+- `release_not_resolved`, `update_evidence_conflict`: review the evidence before comparing.
+- A reviewed exact build (if available, `latest_build`) is compared separately
+  against installed product metadata. Different builds are not automatically
+  ordered or considered unsuitable.
+
+**Maintaining the offline catalog.** Review [MathWorks Downloads](https://www.mathworks.com/downloads/)
+and [MathWorks update guidance](https://www.mathworks.com/help/install/ug/update-mathworks-software-with-internet.html),
+and [Tecplot release history](https://tecplot.com/products/tecplot-360/tecplot-360-ex-features-time/)
+or [Tecplot Downloads](https://tecplot.com/downloads/) on a connected workstation.
+The public Tecplot history lists 2025 R2 Maintenance Release 2 (April 20, 2026)
+and 2024 R1 Maintenance Release 1 (December 2, 2024). These are recorded
+with sources and review dates. MathWorks update numbers for R2026b, R2026a,
+and R2025b are left unverified until confirmed in the vendor downloads
+or official update information; do not infer an update number from its date.
+
+For each confirmed release, edit its entry under the application's
+`maintenance` object, setting `latest_update` to the verified integer
+(or null if unknown), optional `latest_build` to the exact vendor build string,
+`reviewed` to the verification date, and `source` to the authoritative URL.
+Use a separate catalog for locally approved targets if needed. A future
+catalog update can be applied to already-collected inventory without any
+new SSH or application inspections:
+
+```bash
+python3 inventory.py report --catalog catalog.json \
+    --out reports/reassessed reports/fleet/snapshot.json
+```
+
+This is intentionally a reviewed online-to-offline workflow rather than an
+automatic scrape of changing or authenticated vendor pages. It neither
+installs updates nor modifies the systems.
+
+Exit status: 0 = all host-level discoveries completed (individual module
+rows may still need review), 1 = invalid input or report error, 2 = at least
+one host-level discovery failed (partial results are still written).
+
+## 5. Detect changes with the same module name
+
+Collect before and after in separate directories, in the same environment
+and with the same collection options. Then:
+
+```bash
+python3 inventory.py diff reports/before/snapshot.json reports/after/snapshot.json \
+    --out reports/observed-changes.json
+```
+
+Example: `MATLAB/R2025b` might still be advertised even though its modulefile,
+installation symlink, or build metadata changed. Compare the fingerprint
+fields to detect those changes. The diff distinguishes newly listed modules,
+no-longer-listed modules, changed evidence, incomplete inspections, and
+unchanged observed evidence.
+
+Modulefiles and other regular files up to 2 MiB are hashed; larger executable
+files have size/mtime/path recorded instead. Root paths and symlink targets
+are compared, not full tree contents. Thus this is a change indicator, not
+an integrity scan: no observed change does not guarantee the binaries,
+dependencies, or patches are identical. An unreachable system is never
+reported as having removed modules.
+
+## 6. Add another application
+
+Maintain `catalog.json` (or use a separate file via `--catalog`).
+The same collector works with any configured application. Add a record in
+`applications`, for example:
+
+```json
+"example-app": {
+  "display": "Example App",
+  "module_names": ["example-app", "exampleapp"],
+  "executables": ["example"],
+  "root_variables": ["EXAMPLE_ROOT", "EXAMPLE_HOME"],
+  "version_scheme": "numeric",
+  "latest_release": "3.2.1",
+  "source": "https://example.org/releases"
+}
+```
+
+Module names are matched case-insensitively on the first slash-delimited
+component; no fuzzy matching. Nested application naming conventions may
+need a catalog extension. Supported comparisons are MATLAB release families,
+Tecplot year/release-number families, and plain dotted numeric releases.
+Unrecognized naming schemes and labels are reported as unknown rather than
+incorrectly sorted. Select only one application if desired:
+`--app matlab` or `--app tecplot` (repeat for multiple apps).
+
+Update the catalog on a connected workstation after reviewing vendor release
+notes. Remote hosts never need vendor-site connectivity. If a site-approved
+target differs from vendor latest, keep a separate catalog with the approved
+target and document its provenance, rather than silently altering vendor data.
+
+## Delivery and maintenance
+
+Use the standalone
+`hpc-software-inventory` checkout on a connected site and update it with
+`git pull --ff-only`. There is no setup step. Alternatively transfer
+`inventory.py`, `catalog.json`, `systems.example.json`, and this README
+through an approved process to an offline system; no build is needed.
+
+Keep real host mappings and reports out of Git. `systems.json` and
+`reports/` are ignored; prefer that report directory. Results can reveal
+internal topology and install paths—review them and follow your site's
+data handling policy before sharing. The collector deliberately does not
+persist full modulefile output, license-server settings, or environment dumps.
+
+## Validation
+
+```bash
+python3.9 -m unittest discover -s tests -v
+```
+
+Tests use controlled Lmod/Tcl-like output, temporary modulefiles and executable
+stubs (never launched), symlinks, MATLAB metadata, a local fake SSH transport,
+and timeout/unreachable evidence. Real module implementations, remote
+authentication, and site module conventions still need a first controlled
+run on the target systems.
+
+Implementation references: [Lmod terse output](https://lmod.readthedocs.io/en/stable/105_terse_output.html),
+[Environment Modules command reference](https://modules.readthedocs.io/en/stable/module.html),
+[OpenSSH configuration](https://man.openbsd.org/ssh_config),
+[MathWorks installation version metadata](https://www.mathworks.com/matlabcentral/answers/438125-how-can-i-determine-if-matlab-or-matlab-runtime-are-installed).

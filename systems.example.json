@@ -1,0 +1,12 @@
+{
+  "defaults": {
+    "username": "your-login"
+  },
+  "systems": {
+    "cluster-a": {"host": "your-cluster-a-alias", "site": "your-site"},
+    "cluster-b": {"host": "your-cluster-b-alias"},
+    "cluster-c": {"host": "your-cluster-c-alias"},
+    "cluster-d": {"host": "your-cluster-d-alias"},
+    "cluster-e": {"host": "your-cluster-e-alias", "username": "your-other-login"}
+  }
+}

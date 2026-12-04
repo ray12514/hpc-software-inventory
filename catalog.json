@@ -1,0 +1,109 @@
+{
+  "schema": 1,
+  "reviewed": "2026-12-04",
+  "applications": {
+    "matlab": {
+      "display": "MATLAB",
+      "module_names": [
+        "matlab"
+      ],
+      "executables": [
+        "matlab"
+      ],
+      "root_variables": [
+        "MATLAB_ROOT",
+        "MATLAB_HOME",
+        "MATLAB_DIR",
+        "MATLABROOT",
+        "EBROOTMATLAB"
+      ],
+      "version_scheme": "matlab",
+      "latest_release": "R2026b",
+      "release_date": "2026-09-24",
+      "source": "https://www.mathworks.com/company/newsroom/mathworks-introduces-release-2026b-of-matlab-and-simulink.html",
+      "notes": "Release family plus separately reviewed cumulative update targets. Unconfirmed targets remain null.",
+      "maintenance_source": "https://www.mathworks.com/help/install/ug/update-mathworks-software-with-internet.html",
+      "downloads_source": "https://www.mathworks.com/downloads/",
+      "maintenance": {
+        "R2026b": {
+          "latest_update": null,
+          "reviewed": "2026-12-04",
+          "source": "https://www.mathworks.com/help/install/ug/update-mathworks-software-with-internet.html",
+          "notes": "Exact latest cumulative update not confirmed from publicly accessible vendor information. Verify in MathWorks Downloads."
+        },
+        "R2026a": {
+          "latest_update": null,
+          "reviewed": "2026-12-04",
+          "source": "https://www.mathworks.com/help/install/ug/update-mathworks-software-with-internet.html",
+          "notes": "Exact latest cumulative update not confirmed from publicly accessible vendor information. Verify in MathWorks Downloads."
+        },
+        "R2025b": {
+          "latest_update": null,
+          "reviewed": "2026-12-04",
+          "source": "https://www.mathworks.com/help/install/ug/update-mathworks-software-with-internet.html",
+          "notes": "Exact latest cumulative update not confirmed from publicly accessible vendor information. Verify in MathWorks Downloads."
+        }
+      }
+    },
+    "tecplot": {
+      "display": "Tecplot 360",
+      "module_names": [
+        "tecplot",
+        "tecplot360",
+        "tecplot-360",
+        "tecplot360ex",
+        "tecplot-360-ex"
+      ],
+      "executables": [
+        "tec360",
+        "tecplot",
+        "tecplot360"
+      ],
+      "root_variables": [
+        "TECplot_ROOT",
+        "TECPLOT_ROOT",
+        "TECPLOT_HOME",
+        "TECPLOT_DIR",
+        "TEC360HOME",
+        "TEC360_ROOT",
+        "EBROOTTECPLOT"
+      ],
+      "version_scheme": "tecplot",
+      "latest_release": "2026 R1",
+      "release_date": "2026-11-12",
+      "source": "https://tecplot.com/products/tecplot-360/new-in-tecplot-360/",
+      "notes": "Release family plus published maintenance release history. Labels and paths are provisional and may omit maintenance build.",
+      "maintenance_source": "https://tecplot.com/products/tecplot-360/tecplot-360-ex-features-time/",
+      "downloads_source": "https://tecplot.com/downloads/",
+      "maintenance": {
+        "2026 R1": {
+          "latest_update": null,
+          "reviewed": "2026-12-04",
+          "source": "https://tecplot.com/products/tecplot-360/tecplot-360-ex-features-time/",
+          "notes": "Initial release announced; latest maintenance build not independently confirmed."
+        },
+        "2025 R2": {
+          "latest_update": 2,
+          "reviewed": "2026-12-04",
+          "release_date": "2026-04-20",
+          "source": "https://tecplot.com/products/tecplot-360/tecplot-360-ex-features-time/",
+          "notes": "Latest numbered maintenance release listed in public release history for this release family; confirm against customer downloads if needed."
+        },
+        "2024 R1": {
+          "latest_update": 1,
+          "reviewed": "2026-12-04",
+          "release_date": "2024-12-02",
+          "source": "https://tecplot.com/products/tecplot-360/tecplot-360-ex-features-time/",
+          "notes": "Latest numbered maintenance release listed in public release history for this release family; confirm against customer downloads if needed."
+        },
+        "2022 R2": {
+          "latest_update": 1,
+          "reviewed": "2026-12-04",
+          "release_date": "2023-05-18",
+          "source": "https://tecplot.com/products/tecplot-360/tecplot-360-ex-features-time/",
+          "notes": "Latest numbered maintenance release listed in public release history for this release family; confirm against customer downloads if needed."
+        }
+      }
+    }
+  }
+}

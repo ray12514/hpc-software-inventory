@@ -1,0 +1,260 @@
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import inventory as inv
+
+
+class InventoryTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.tree = self.root / "modules"
+        self.tree.mkdir()
+        self.other = self.root / "shadow"
+        self.other.mkdir()
+        for d in (self.tree, self.other):
+            (d / "MATLAB").mkdir()
+        self.mat = self.root / "MATLAB" / "R2025b"
+        self.new_mat = self.root / "MATLAB" / "R2026b"
+        self.tec = self.root / "Tecplot" / "2026R1"
+        for r, name in ((self.mat, "matlab"), (self.new_mat, "matlab"), (self.tec, "tec360")):
+            (r / "bin").mkdir(parents=True)
+            p = r / "bin" / name
+            p.write_text("#!/bin/sh\nexit 91\n")
+            p.chmod(0o755)
+        self.metadata = self.mat / "VersionInfo.xml"
+        self.metadata.write_text("<root><release>R2025b</release><version>25.2.0.123</version><description>Update 2</description></root>")
+        (self.new_mat / "VersionInfo.xml").write_text("<root><release>R2026b</release><version>26.2.0.456</version><description>Update 1</description></root>")
+        self.current = self.root / "matlab-current"
+        self.current.symlink_to(self.mat, target_is_directory=True)
+        self.mfile = self.tree / "MATLAB" / "R2025b.lua"
+        self.mfile.write_text("-- test modulefile\n")
+        (self.other / "MATLAB" / "R2025b.lua").write_text("-- shadowed modulefile\n")
+        (self.tree / "MATLAB" / "stable.lua").symlink_to(self.mfile)
+        (self.tree / "tecplot").mkdir()
+        (self.tree / "tecplot" / "2026R1").write_text("#%Module\n")
+        # Fixture represents actual terse/show outputs and changes a child-shell PATH.
+        self.init = self.root / "module-init.sh"
+        self.init.write_text(f'''
+module() {{
+    case "$*" in
+        "-t avail")
+            cat >&2 <<'EOF'
+{self.tree}:
+MATLAB/
+MATLAB/R2025b(D)
+MATLAB/stable(@MATLAB/R2025b)
+tecplot/
+tecplot/2026R1
+{self.other}:
+MATLAB/R2025b
+matlab-runtime/R2026b
+EOF
+            ;;
+        "-t spider")
+            printf 'MATLAB/R2025b\\nMATLAB/R2026b\\n' >&2 ;;
+        "show MATLAB"|"show MATLAB/R2025b"|"show MATLAB/stable")
+            cat >&2 <<'EOF'
+-----
+{self.mfile}:
+prepend_path("PATH","{self.current}/bin")
+setenv("MATLAB_ROOT","{self.current}")
+setenv("MLM_LICENSE_FILE","secret-license-value")
+------
+EOF
+            ;;
+        "show tecplot"|"show tecplot/2026R1")
+            cat >&2 <<'EOF'
+-----
+{self.tree}/tecplot/2026R1:
+prepend-path PATH {self.tec}/bin
+setenv TECPLOT_HOME {self.tec}
+-----
+EOF
+            ;;
+        "load MATLAB/R2025b"|"load MATLAB/stable")
+            export PATH="{self.current}/bin:$PATH"
+            export MATLAB_ROOT="{self.current}"
+            export LOADEDMODULES=MATLAB/R2025b ;;
+        "load tecplot/2026R1") return 1 ;;
+        *) return 1 ;;
+    esac
+}}
+''')
+        self.catalog = inv.read_json(inv.HERE / "catalog.json")
+        self.apps = self.catalog["applications"]
+
+    def collect(self, **kw):
+        return inv.collect("test", self.apps, str(self.init), **kw)
+
+    def test_collect_paths_defaults_metadata_shadow_and_no_license_data(self):
+        s = self.collect(resolve=True)
+        ars = s["applications"]["matlab"]["records"]
+        self.assertEqual([r["module"] for r in ars], ["MATLAB/R2025b", "MATLAB/stable"])
+        r = ars[0]
+        self.assertEqual(r["modulefile"]["path"], str(self.mfile))
+        self.assertEqual(len(r["listed_files"]), 2)
+        self.assertEqual(r["default_for"], ["MATLAB"])
+        self.assertEqual(r["product_metadata"]["description"], "Update 2")
+        self.assertEqual(inv.compare_release(r, self.apps["matlab"]), ("older_release", "product_metadata"))
+        self.assertEqual(r["resolution"]["executables"][0]["evidence"], "loaded_path_changed")
+        self.assertEqual(ars[1]["listed_files"][0]["link_target"], str(self.mfile))
+        self.assertEqual(ars[1]["alias_targets"], ["MATLAB/R2025b"])
+        self.assertNotIn("secret-license-value", json.dumps(s))
+        self.assertEqual(s["applications"]["tecplot"]["records"][0]["resolution"]["status"], "load_failed")
+        self.assertEqual(inv.compare_release(s["applications"]["tecplot"]["records"][0], self.apps["tecplot"]), ("matches_release", "install_path_hint"))
+
+    def test_retarget_same_label_and_update_metadata(self):
+        before = self.collect()
+        self.current.unlink()
+        self.current.symlink_to(self.new_mat, target_is_directory=True)
+        after = self.collect()
+        r = after["applications"]["matlab"]["records"][0]
+        self.assertEqual(r["module_version"], "R2025b")
+        self.assertEqual(r["product_metadata"]["release"], "R2026b")
+        self.assertEqual(inv.compare_release(r, self.apps["matlab"])[0], "version_evidence_conflict")
+        changes = inv.diff([before], [after])
+        first = next(c for c in changes if c.get("module") == "MATLAB/R2025b")
+        self.assertEqual(first["status"], "evidence_changed")
+        self.assertIn("product_metadata", first["changed_fields"])
+        self.assertIn("install_roots", first["changed_fields"])
+        unchanged = inv.diff([after], [after])
+        self.assertTrue(all(c["status"] == "no_observed_change" for c in unchanged))
+
+    def test_patch_same_release(self):
+        before = self.collect()
+        self.metadata.write_text("<root><release>R2025b</release><description>Update 3</description></root>")
+        after = self.collect()
+        self.assertIn("product_metadata", inv.diff([before], [after])[0]["changed_fields"])
+
+    def test_spider_not_visible_and_partial(self):
+        s = self.collect(spider=True)
+        r = next(x for x in s["applications"]["matlab"]["records"] if x["module"] == "MATLAB/R2026b")
+        self.assertEqual(r["availability"], "spider_only")
+        self.assertEqual(inv.compare_release(r, self.apps["matlab"])[0], "not_visible")
+        self.assertEqual(s["applications"]["tecplot"]["spider_status"], "ok")
+        self.init.write_text(self.init.read_text().replace('"-t spider")', '"-t unsupported")'))
+        self.assertEqual(self.collect(spider=True)["applications"]["tecplot"]["spider_status"], "partial_or_unsupported")
+
+    def test_report_and_diff_unreachable(self):
+        s = self.collect()
+        failed = inv.failed("test", "ssh_timeout", self.apps)
+        self.assertEqual(inv.diff([s], [failed]), [{"system": "test", "status": "not_comparable"}])
+        out = self.root / "report"
+        inv.report([s, inv.failed("offline", "ssh_timeout", self.apps)], self.apps, self.catalog, out)
+        self.assertIn("ssh_timeout", (out / "report.md").read_text())
+        self.assertIn("modulefile_realpath", (out / "inventory.csv").read_text())
+        self.assertEqual(len(inv.load_snapshots([out / "snapshot.json"])), 2)
+
+    def test_fake_ssh_protocol(self):
+        # A local transport stub runs the streamed script; no SSH to real systems.
+        bin_dir = self.root / "fake-bin"
+        bin_dir.mkdir()
+        ssh = bin_dir / "ssh"
+        ssh.write_text('#!/bin/bash\nfor arg in "$@"; do cmd=$arg; done\nprintf "fixture banner\\n"\nexec bash -c "$cmd"\n')
+        ssh.chmod(0o755)
+        args = inv.parser().parse_args(["collect", "--systems", "unused", "--out", "unused", "--resolve"])
+        with patch.dict(os.environ, {"PATH": str(bin_dir) + ":" + os.environ["PATH"]}):
+            result = inv.remote("test", {"host": "fixture-host", "python": sys.executable, "module_init": str(self.init)}, self.apps, args)
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(len(result["applications"]["matlab"]["records"]), 2)
+
+    def test_release_and_maintenance_are_independent(self):
+        snap = self.collect()
+        r = snap["applications"]["matlab"]["records"][0]
+        app = self.apps["matlab"]
+        status, _ = inv.compare_release(r, app)
+        self.assertEqual(status, "older_release")
+        unknown = inv.maintenance_assessment(r, app, status)
+        self.assertEqual(unknown["observed_release"], "R2025b")
+        self.assertEqual(unknown["installed_update"], 2)
+        self.assertEqual(unknown["maintenance_status"], "target_not_verified")
+        # Synthetic reviewed targets test logic, not claims about vendor releases.
+        app["maintenance"]["R2025b"].update(latest_update=3, latest_build="25.2.0.456")
+        older = inv.maintenance_assessment(r, app, status)
+        self.assertEqual(older["latest_update_for_release"], 3)
+        self.assertEqual(older["maintenance_status"], "older_reviewed_update")
+        self.assertEqual(older["build_status"], "differs_from_reviewed_build")
+        app["maintenance"]["R2025b"].update(latest_update=2, latest_build="25.2.0.123")
+        current = inv.maintenance_assessment(r, app, status)
+        self.assertEqual(current["maintenance_status"], "matches_reviewed_update")
+        self.assertEqual(current["build_status"], "matches_reviewed_build")
+        r["product_metadata_candidates"].append({"release": "R2025b", "version": "25.2.0.777", "description": "Update 3"})
+        self.assertEqual(inv.maintenance_assessment(r, app, status)["maintenance_status"], "update_evidence_conflict")
+
+    def test_tecplot_maintenance_hint_not_assumed_zero(self):
+        app = self.apps["tecplot"]
+        r = {"module_version": "2025R2-MR1", "availability": "visible", "show_status": "ok",
+             "modulefile": {"path": "/test/tecplot/2025R2-MR1.lua"}}
+        s, _ = inv.compare_release(r, app)
+        m = inv.maintenance_assessment(r, app, s)
+        self.assertEqual(m["installed_update"], 1)
+        self.assertEqual(m["latest_update_for_release"], 2)
+        self.assertEqual(m["maintenance_status"], "older_reviewed_update")
+        self.assertEqual(m["update_evidence"], "module_label")
+        r["module_version"] = "2025R2"
+        self.assertEqual(inv.maintenance_assessment(r, app, s)["maintenance_status"], "installed_update_unknown")
+        self.assertIsNone(inv.maintenance_number("", "matlab"))
+
+    def test_html_and_json_assessment(self):
+        snap = self.collect()
+        snap["site"] = "<test-site>"
+        out = self.root / "report2"
+        inv.report([snap], self.apps, self.catalog, out)
+        doc = (out / "report.html").read_text()
+        self.assertIn("&lt;test-site&gt;", doc)
+        self.assertNotIn("<test-site>", doc)
+        self.assertIn("Installed update", doc)
+        self.assertIn("target_not_verified", doc)
+        summary = inv.read_json(out / "assessment.json")
+        self.assertEqual(summary["records"][0]["installed_update"], 2)
+        self.assertEqual(summary["records"][0]["product_version"], "25.2.0.123")
+        self.assertEqual(summary["summary"][0]["site"], "<test-site>")
+
+    def test_fleet_explicit_hosts_and_usernames(self):
+        config = self.root / "systems.json"
+        inv.write_json(config, {"defaults": {"username": "testuser"}, "systems": {
+            "first": {"host": "host-a", "site": "center A"},
+            "second": {"host": "host-b", "username": "otheruser", "site": "center B"}
+        }})
+        out = self.root / "fleet"
+        targets = []
+        def fake(system, site, apps, args):
+            targets.append((system, site["host"], site["username"]))
+            return inv.failed(system, "ssh_timeout", apps) if system == "first" else inv.collect(system, apps, str(self.init))
+        with patch.object(inv, "remote", side_effect=fake), patch.object(sys, "argv", ["inventory.py", "fleet", "--systems", str(config), "--out", str(out)]):
+            self.assertEqual(inv.main(), 2)
+        self.assertEqual(targets, [("first", "host-a", "testuser"), ("second", "host-b", "otheruser")])
+        raw = (out / "snapshot.json").read_text()
+        self.assertIn("center A", raw)
+        self.assertIn("center B", raw)
+        self.assertNotIn("testuser", raw)
+        self.assertNotIn("otheruser", raw)
+        self.assertNotIn("host-a", raw)
+        self.assertEqual(len(inv.load_snapshots([out / "snapshot.json"])), 2)
+
+    def test_ssh_username_handling(self):
+        args = inv.parser().parse_args(["fleet", "--out", "unused"])
+        for host, user, expected in [("fixture-host", "myuser", "myuser@fixture-host"), ("siteuser@fixture-host", "myuser", "siteuser@fixture-host")]:
+            with patch.object(inv.subprocess, "run", return_value=subprocess.CompletedProcess([], 1, "", "")) as run:
+                inv.remote("a", {"host": host, "username": user}, self.apps, args)
+                self.assertEqual(run.call_args.args[0][-2], expected)
+
+    def test_generic_versions_and_unrecognized(self):
+        self.assertEqual(inv.release_key("1.2.0", "numeric"), (1, 2))
+        self.assertIsNone(inv.release_key("latest", "numeric"))
+        self.assertGreater(inv.release_key("2026 R2", "tecplot"), inv.release_key("2025R10", "tecplot"))
+        self.assertIsNone(inv.release_key("2026", "tecplot"))
+        self.assertIsNone(inv.release_key("25.2", "matlab"))
+
+
+if __name__ == "__main__":
+    unittest.main()
