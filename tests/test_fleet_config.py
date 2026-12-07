@@ -142,7 +142,7 @@ class FleetConfigTest(unittest.TestCase):
         self.assertIn("StrictHostKeyChecking: ask", text)
         self.assertIn("BatchMode: no", text)
         command = next(line.split("SSH test: ", 1)[1] for line in text.splitlines() if "SSH test:" in line)
-        self.assertEqual(shlex.split(command), ["/fixture/ssh", "-T", "own@gateway-b", "true"])
+        self.assertEqual(shlex.split(command), ["/fixture/ssh", "-T", "-o", "LogLevel=ERROR", "own@gateway-b", "true"])
 
     def test_fleet_debug_settings_print_once_and_stay_out_of_reports(self):
         effective = "hostname destination.invalid\nport 2200\nuser own\nuserknownhostsfile /fixture/private-host-store\n"
@@ -177,7 +177,7 @@ class FleetConfigTest(unittest.TestCase):
         for status, count, transport, messages in (
             ("ssh_authentication_failed", None, None, ["visibility unknown", "ssh_authentication_failed"]),
             ("module_unavailable", None, "ssh", ["Remote Python completed", "module_init"]),
-            ("ok", 0, "ssh", ["Remote Python completed", "0 recognizable module names", "--login-shell"]),
+            ("ok", 0, "ssh", ["Remote Python completed", "0 recognizable module names", "MODULEPATH"]),
             ("ok", 82, "ssh", ["Remote Python completed", "82", "no matching names", "catalog"]),
             ("ok", None, None, ["did not record the module count"]),
         ):

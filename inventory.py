@@ -39,16 +39,35 @@ MAX_FILE = 2 * 1024 * 1024
 BOOTSTRAP = r'''
 export LC_ALL=C
 export LMOD_COLORIZE=no
+export MODULES_COLOR=never
+shopt -s expand_aliases
+inv_init_source=inherited
 if [ -n "$INV_MODULE_INIT" ]; then
     [ -f "$INV_MODULE_INIT" ] && [ -r "$INV_MODULE_INIT" ] || exit 81
     . "$INV_MODULE_INIT" || exit 82
-elif ! type module >/dev/null 2>&1; then
+    inv_init_source=configured
+elif ! declare -F module && ! alias module && [[ ${MODULESHOME:-} = /* ]] &&
+        [ -f "$MODULESHOME/init/bash" ] && [ -r "$MODULESHOME/init/bash" ]; then
+    . "$MODULESHOME/init/bash" || exit 82
+    inv_init_source=MODULESHOME
+elif ! type module; then
     for init in /etc/profile.d/modules.sh /etc/profile.d/lmod.sh /usr/share/lmod/lmod/init/bash /usr/share/Modules/init/bash /usr/share/modules/init/bash; do
         if [ -r "$init" ]; then . "$init"; fi
         if type module >/dev/null 2>&1; then break; fi
     done
-fi
+    inv_init_source=system
+fi >/dev/null 2>&1
 type module >/dev/null 2>&1 || exit 79
+'''
+AVAIL = r'''
+inv_backend=unknown
+if [ -n "${LMOD_CMD:-}" ] && [ -z "${MODULES_CMD:-}" ]; then
+    inv_backend=Lmod
+elif [ -z "${LMOD_CMD:-}" ] && [ -n "${MODULES_CMD:-}${MODULE_VERSION:-}" ]; then
+    inv_backend='Environment Modules (Tcl)'
+fi
+printf '\0INV_MODULE_ENV\0%s\0%s\0%s\0' "$inv_backend" "$inv_init_source" "${MODULEPATH:-}"
+module "$@"
 '''
 RESOLVE = r'''
 name=$1; shift
@@ -450,7 +469,20 @@ def collect(system, applications, module_init="", resolve=False, spider=False, t
               "applications": {}}
     if progress:
         progress("avail")
-    status, output = module_call(["-t", "avail"], module_init, timeout)
+    status, output = module_call(["-t", "avail"], module_init, timeout, AVAIL)
+    # Read context established by the same shell that runs avail, including
+    # changes made by its site init. Ignore any earlier shell startup banner.
+    _, marker, payload = output.partition("\0INV_MODULE_ENV\0")
+    parts = payload.split("\0", 3)
+    if (marker and len(parts) == 4 and parts[0] in ("Lmod", "Environment Modules (Tcl)", "unknown")
+            and parts[1] in ("configured", "inherited", "MODULESHOME", "system")):
+        backend, init_source, paths, output = parts
+        modulepaths = dict.fromkeys(p for p in paths.split(":")
+                                   if p.startswith("/") and len(p) <= 1024 and p.isprintable())
+        result["module_environment"] = {"backend": backend, "init_source": init_source,
+                                        "modulepaths": list(modulepaths)[:64]}
+    elif status == "ok":
+        status = "module_init_failed"
     result["status"] = status
     available = parse_avail(output) if status == "ok" else {}
     if status == "ok":
@@ -842,6 +874,10 @@ def ssh_options(interactive=False, debug=False):
         options += ["-o", "ConnectTimeout=15", "-o", "StrictHostKeyChecking=yes", "-o", "BatchMode=yes"]
     if debug:
         options += ["-o", "LogLevel=DEBUG1"]
+    elif interactive:
+        # OpenSSH's welcome banner is INFO. Keyboard-interactive instructions
+        # and prompts still go directly to the user's terminal at ERROR.
+        options += ["-o", "LogLevel=ERROR"]
     return options
 
 
@@ -963,6 +999,8 @@ def fleet_targets(path, requested):
         site = {**defaults, **systems[system]}
         if site.get("transport", "auto") not in ("local", "ssh", "auto"):
             raise ValueError(f"System {system} transport must be auto, local or ssh")
+        if "login_shell" in site and not isinstance(site["login_shell"], bool):
+            raise ValueError(f"System {system} needs a boolean for login_shell")
         if site.get("transport") != "local":
             ssh_settings(system, site)
         for key in ("module_init", "site"):
@@ -988,7 +1026,7 @@ SSH_HINTS = {
     "ssh_host_key_failed": "OpenSSH refused host-key verification. Check the destination and each jump host against your site's trusted host records. Use --ssh-debug for any additional client diagnostics.",
     "ssh_dns_failed": "SSH could not resolve a hostname. Check the displayed destination and any configured jump host.",
     "ssh_connection_failed": "The SSH connection failed. Check the displayed destination, port, network and any required gateway.",
-    "remote_python_unavailable": "Set python in systems.json to a working Python 3.6+ executable, or use --login-shell if the site adds Python to PATH during login.",
+    "remote_python_unavailable": "Check the remote startup environment and set python in systems.json to the absolute path of a working Python 3.6+ executable.",
     "remote_python_unsupported": "The remote Python version is too old. Set python in systems.json to a Python 3.6+ executable, or omit it to search PATH automatically.",
     "remote_probe_failed": "Remote Python started but the collector exited. Check the site Python and module setup.",
     "ssh_or_remote_command_failed": "Check SSH access and remote-command support using the configured Python on this host.",
@@ -1262,7 +1300,7 @@ def stream_ssh(ssh, interactive, timeout, module_names, log_pipe=None):
                 process.kill()
 
 
-def remote_probe_command(config, configured_python=None, login_shell=False):
+def remote_probe_command(config, configured_python=None, login_shell=True):
     """Select a Python on the target without consuming the probe script on stdin."""
     candidates = [configured_python] if configured_python else (
         ["python3"] + ["python3." + str(minor) for minor in range(15, 5, -1)] + ["python"]
@@ -1283,7 +1321,15 @@ def remote_probe_command(config, configured_python=None, login_shell=False):
         '[ -n "$selected" ] || exit "$failure"; exec "$selected" - _probe "$config"'
     )
     shell = ["bash", "-lc"] if login_shell else ["/bin/sh", "-c"]
+    if login_shell:
+        # Login profiles can read stdin, print a greeting, or define an
+        # unexported module function. Hand Python the original probe stream.
+        launcher = ('for fn in module _module_raw __module_raw; do '
+                    'if declare -F "$fn" >/dev/null; then export -f "$fn"; fi; done; '
+                    'exec 0<&9 9<&-; ') + launcher
     arguments = shell + [launcher, "inventory", json.dumps(config, separators=(",", ":"))] + candidates
+    if login_shell:
+        arguments = ["/bin/sh", "-c", 'exec 9<&0 </dev/null 2>&1; exec "$@"', "inventory"] + arguments
     return " ".join(shlex.quote(argument) for argument in arguments)
 
 
@@ -1291,7 +1337,10 @@ def remote(system, site, applications, args):
     host, python = ssh_settings(system, site)
     config = {"system": system, "applications": applications, "module_init": site.get("module_init", ""),
               "resolve": args.resolve, "spider": args.spider, "timeout": args.module_timeout}
-    command = remote_probe_command(config, python if "python" in site else None, getattr(args, "login_shell", False))
+    login_shell = getattr(args, "login_shell", None)
+    if login_shell is None:
+        login_shell = site.get("login_shell", True)
+    command = remote_probe_command(config, python if "python" in site else None, login_shell)
     debug = getattr(args, "ssh_debug", False)
     print("  Waiting for SSH login and remote Python startup", file=sys.stderr, flush=True)
     module_names = {name.casefold() for app in applications.values() for name in app["module_names"]}
@@ -1390,9 +1439,30 @@ def empty_discovery_note(snap, data):
     if count is None:
         return "No matching modules. This snapshot did not record the module count."
     if count == 0:
-        return "module -t avail returned 0 recognizable module names. Check module initialization. For SSH, try --login-shell."
+        return "module -t avail returned 0 recognizable module names. Check the site's module initialization and MODULEPATH."
     return (f"module -t avail listed {count} module names with no matching names for this application. "
-            "Check the site module name against the catalog or use --spider with Lmod.")
+            "Check the site's application module name against the catalog.")
+
+
+MODULE_ENVIRONMENT_CHECK = ("Compare MODULEPATH and module -t avail in a normal login on this host. "
+                            "If the paths differ, set module_init to the site's Bash setup script.")
+
+
+def module_environment_fields(snap, apps):
+    context = snap.get("module_environment")
+    if not isinstance(context, dict) or not context:
+        return []
+    selected = [v for k, v in snap.get("applications", {}).items() if k in apps]
+    if all(data.get("discovery_status") == "ok" and data.get("spider_status") != "partial_or_unsupported"
+           and any(r.get("availability") == "visible" for r in data.get("records", [])) for data in selected):
+        return []
+    source_names = {"configured": "configured module_init script", "MODULESHOME": "$MODULESHOME/init/bash",
+                    "inherited": "module command inherited by the probe", "system": "system module initialization script"}
+    fields = [("Module backend", context.get("backend") or "unknown"),
+              ("Initialized from", source_names.get(context.get("init_source"), "unknown"))]
+    paths = context.get("modulepaths") or []
+    fields.extend(("MODULEPATH", p) for p in paths or ["No absolute module search paths recorded"])
+    return fields
 
 
 def no_security_actions(records):
@@ -1699,6 +1769,11 @@ def terminal_report(snapshots, apps, catalog, width=100, color=False):
             hint = SSH_HINTS.get(status)
             if hint:
                 field("Next check", hint, depth=2, tone="review")
+        environment = module_environment_fields(snap, apps)
+        for caption, value in environment:
+            field(caption, value, depth=2)
+        if environment:
+            field("Compare on host", MODULE_ENVIRONMENT_CHECK, depth=2)
         if snap.get("collected_at"):
             add("Collected:  " + terminal_text(snap["collected_at"]), tone="muted")
 
@@ -1858,6 +1933,13 @@ def report(snapshots, apps, catalog, dest, show_terminal=False, width=None, colo
               "|---|---|---|---:|---|---|---|"]
     for r in summary:
         lines.append("| " + " | ".join(md_cell(r.get(k)) for k in ("system", "application", "target_release", "visible_modules", "defaults", "review", "security_review")) + " |")
+    environments = [(snap["system"], module_environment_fields(snap, apps)) for snap in snapshots]
+    if any(fields for _, fields in environments):
+        lines += ["", "## Module search paths for incomplete discovery", "", MODULE_ENVIRONMENT_CHECK]
+        for system, fields in environments:
+            if fields:
+                lines.extend(["", "### " + markdown_literal(system), ""])
+                lines.extend("- **" + label + "** " + markdown_literal(value) for label, value in fields)
     lines += ["", "## Module detail", "", "| System | Application | Module | Observed release | Release comparison | Release evidence | Installed update | Reviewed update | Maintenance comparison | Update evidence | Security assessment | Install path |",
               "|---|---|---|---|---|---|---:|---:|---|---|---|---|"]
     for r in records:
@@ -2053,7 +2135,12 @@ def parser():
             add_ssh_mode(q)
             q.add_argument("--ssh-debug", action="store_true",
                            help="print bounded, filtered OpenSSH connection diagnostics to stderr")
-            q.add_argument("--login-shell", action="store_true", help="start the remote probe in a noninteractive Bash login shell for site PATH and module setup")
+            startup = q.add_mutually_exclusive_group()
+            startup.add_argument("--login-shell", dest="login_shell", action="store_true",
+                                 help="load the remote Bash login profile (default)")
+            startup.add_argument("--no-login-shell", dest="login_shell", action="store_false",
+                                 help="use the remote command environment without Bash login startup")
+            q.set_defaults(login_shell=None)
             q.add_argument("--host-timeout", type=int, default=300)
         else:
             q.add_argument("snapshots", nargs="+", help="snapshot.json files or report directories")

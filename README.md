@@ -61,10 +61,10 @@ python3 inventory.py local --system my-system --out reports/my-system
 ```
 
 This uses `module -t avail` and `module show` for the configured applications.
-The collector uses non-login Bash children, preserving the inherited module
-context; it tries common Modules/Lmod initialization files if the module
-command is unavailable. Use `--module-init /path/to/site/modules-init.sh` if
-required. It does not purge/swap your programming environment.
+Local collection uses the module environment inherited from your session. Its
+Bash children use the active module setup, including the Bash initialization
+file under `MODULESHOME` when needed. For a site-specific setup, pass
+`--module-init /path/to/site/modules-init.sh`.
 
 For a stronger mapping from modules to their executables and installation
 roots, optionally load **only** the selected application modules in independent
@@ -78,9 +78,9 @@ Use `--resolve` with normal, trusted site modulefiles. Modulefiles can run
 site-defined hooks; although no MATLAB or Tecplot binary is launched and
 the parent environment is unchanged, module loading is not a sandbox.
 If a module requires another compiler or master module, establish that context
-yourself first. For Lmod, `--spider` additionally lists hierarchy names not
-visible in the active context. Such names are marked `spider_only` until they
-are visible and inspectable; no speculative prerequisite modules are loaded.
+yourself first. On Lmod and versions of Tcl Environment Modules that support
+`spider`, `--spider` can also find modules behind prerequisites. The report
+marks these records `spider_only`. [Environment Modules hierarchy search](https://modules.readthedocs.io/en/latest/user-guide.html#spider)
 
 ## 2. Collect remotely from a central login/gateway
 
@@ -122,6 +122,10 @@ python3 inventory.py fleet --systems systems.json --resolve \
 
 From a terminal on the gateway, run the ordinary `fleet` command. It starts the gateway's `ssh` executable as your account and uses your OpenSSH settings for the destination. OpenSSH can show its usual host-key, password, or MFA prompt. If it asks about a new server, verify the fingerprint through the site's trusted channel before accepting. For GitLab CI or cron, fleet automatically selects batch mode when standard input is not a terminal. Use `--batch` to request that mode explicitly. It requires a previously trusted host key and disables SSH prompts.
 
+For SSH targets, fleet starts a noninteractive Bash login shell by default. It reads the target's Bash login profiles once before selecting Python. Module discovery, `module show` and optional loads inherit the resulting environment. This supports site-configured module systems, including Tcl Environment Modules on Cray. Cray sites can choose their own default module sets and search directories. [HPE system module environment setup](https://cpe.ext.hpe.com/docs/24.11/craype/setup_mod_env.html)
+
+If a site requires the previous plain remote command, set `"login_shell": false` in that system's entry in `systems.json`. For a single run, `--no-login-shell` forces the plain command and `--login-shell` forces Bash login startup for the selected SSH targets.
+
 Both `check-config` and `fleet` show the chosen route on your terminal. For SSH entries, they show the configured destination and the hostname, user and port obtained from the gateway's OpenSSH configuration when available. The actual connection tests DNS, host keys and authentication. Each host reports completion before the fleet advances.
 
 Keep your existing `defaults.username` and host entries. For SSH targets, omit `python` to let the collector check the remote command's `PATH`. For example, if `python3` is 3.6 and `python3.11` is available, it chooses 3.11. A host with only Python 3.6 can also run the collector. The fleet run prints the selected interpreter and version. To pin one, set `"python": "/opt/python/bin/python3.11"` in that host's entry. Even `"python": "python3"` is an explicit choice. Local collection uses the interpreter you used to start `inventory.py`.
@@ -136,23 +140,23 @@ Open the saved report on the gateway. This reads the snapshot offline.
 python3 inventory.py terminal reports/cluster-a-first
 ```
 
-Look at **Collection** and the module discovery details. A failed command leaves discovery incomplete. An empty listing means the collector saw no module entries in that session. A positive count with zero target matches means it saw modules but found no name for the selected application. The inventory recognizes product names in paths such as `math/matlab/R2025b`. For different site names, add the exact product name to `module_names` in a private catalog and pass `--catalog` during collection. A zero-module report provides no installations to assess for security actions. Older snapshots can lack the listing counts.
+Check the collection status, the detected module system and its `MODULEPATH` directories. A successful listing of nine modules with zero matches means none of the nine names matched the selected application. Its installation and security status remain unknown. Older snapshots can lack the listing count or module environment details.
 
-1. In your usual login session **on the target**, compare `module -t avail` with `python3 inventory.py local --system cluster-a --out reports/local-check` if the checkout is available there. To see just likely matches, use `module -t avail 2>&1 | grep -Ei 'matlab|tecplot'`.
-2. If the login session shows the products, retry from the gateway with the target's Bash login startup and a hierarchy search:
+1. Log in to the **target** as the same user. Compare its module system, search directories and visible applications with the report. In Bash, run:
 
    ```bash
-   python3 inventory.py fleet --systems systems.json --system cluster-a \
-     --login-shell --spider --out reports/cluster-a-login
+   module -V
+   printf '%s\n' "$MODULEPATH" | tr ':' '\n'
+   module -t avail 2>&1 | grep -Ei 'matlab|tecplot'
    ```
 
-   `--login-shell` runs a noninteractive Bash login shell for the remote probe. For a site with a dedicated initialization script, set `module_init` in the host entry to the trusted **remote** Bash file that establishes the module paths. An explicit `module_init` is sourced even when a module function already exists.
-3. A hierarchy-only match identifies a module that needs a prerequisite or a different module environment. Establish that site-specific context and collect again. Once the module is visible, add `--resolve` to identify its executable and installation root.
+2. If the manual login shows additional application directories, check where that site sets them. A profile can reserve setup for interactive shells or put it in a different login shell's startup file. In the affected entry of `systems.json`, set `module_init` to the trusted **remote Bash script** that selects the site's module system and establishes its application paths. Fleet sources this file before each module operation. Rerun the same fleet command.
+3. If the paths agree, check the actual product names. The inventory recognizes names such as `math/matlab/R2025b`. For a different spelling, add the site's product name to `module_names` in a private catalog and pass `--catalog`. If the site exposes applications only through a programming environment, use its documented setup. On a system with hierarchy search, add `--spider` to find hierarchy-only records. Once the module is visible, `--resolve` checks its executable and installation root.
 
 ### If collection waits at “Collecting”
 
 1. **Check which machine is being inspected.** Run `check-config` above from the same checkout and gateway. If the file or ID cannot be found, correct the file path or use a key listed under `systems`. To inspect your current login session directly, run `python3 inventory.py local --system cluster-a --out reports/local-check`. Here `cluster-a` labels the report.
-2. **Compare a manual login with the fleet connection.** Fleet uses your local terminal for SSH prompts and opens a remote command session to run the inventory. To inspect a connection, select one system and add `--ssh-debug`.
+2. **Compare a manual login with the fleet connection.** Fleet uses your local terminal for SSH prompts and opens a remote command session to run the inventory. Normal attended runs suppress routine OpenSSH greetings and show host-key, password and MFA prompts, collection stages and failures. To inspect a connection, select one system and add `--ssh-debug`.
 
    ```bash
    python3 inventory.py fleet --systems systems.json --system cluster-b \
@@ -160,7 +164,7 @@ Look at **Collection** and the module discovery details. A failed command leaves
    ```
 
    Read the SSH exit code and client diagnostic lines on the terminal. The tool filters verbose SSH output and keeps it out of the inventory reports. `Permission denied` indicates an authentication failure. If you see `Authenticated to` followed by an error requesting a remote command, SSH accepted the login and the failure occurred later. If the site requires a remote terminal for command execution, use local collection in section 3.
-3. **Use the last stage to narrow the wait.** A timeout before the remote Python start message can include SSH connection, authentication, shell startup or interpreter startup. If Python is visible only after your login profile runs, try `--login-shell` or set the host's `python` field to its absolute path. A timeout after the Python start message means collection began. If module discovery reports an unavailable module command, set `"module_init": "/path/to/site/modules-init.sh"` to the remote Bash initialization file. If a module operation runs slowly, try one ID with the default options before adding `--resolve` or `--spider`. The whole SSH session defaults to 300 seconds (`--host-timeout`), each module operation to 30 seconds (`--module-timeout`).
+3. **Use the last stage to narrow the wait.** A timeout before the remote Python start message can include SSH connection, authentication, shell startup or interpreter startup. If the login profile leaves Python outside `PATH`, set the host's `python` field to its absolute path. A timeout after the Python start message means collection began. If module discovery reports an unavailable module command, set `"module_init": "/path/to/site/modules-init.sh"` to the remote Bash initialization file. If a module operation runs slowly, try one ID with the default options before adding `--resolve` or `--spider`. The whole SSH session defaults to 300 seconds (`--host-timeout`), each module operation to 30 seconds (`--module-timeout`).
 
 For troubleshooting, share the last stage and completion status. Redact actual usernames, hostnames and private paths from any output you share.
 

@@ -74,12 +74,12 @@ module() {{
         self.args.login_shell = True
         calls = self.root / "calls"
         script = (
-            "import os, sys\n"
+            "import os, shlex, sys\n"
             "from pathlib import Path\n"
             f"with Path({str(calls)!r}).open('a') as f: print('call', file=f)\n"
             "assert '-T' in sys.argv\n"
             "assert not any(arg.startswith(('BatchMode=', 'StrictHostKeyChecking=')) for arg in sys.argv)\n"
-            "assert sys.argv[-1].startswith('bash -lc ')\n"
+            "assert '-lc' in shlex.split(sys.argv[-1])\n"
             "print('banner-without-newline', end='', flush=True)\n"
             "os.execl('/bin/sh', 'sh', '-c', sys.argv[-1])\n"
         )
@@ -191,7 +191,7 @@ module() {{
     def test_interactive_host_key_revoked_uses_client_log_without_debug(self):
         script = (
             "import sys\n"
-            "assert 'LogLevel=DEBUG1' not in sys.argv\n"
+            "assert 'LogLevel=ERROR' in sys.argv and 'LogLevel=DEBUG1' not in sys.argv\n"
             "with open(sys.argv[sys.argv.index('-E') + 1], 'w') as log:\n"
             "    print('The RSA host key for node.test is marked as revoked.', file=log)\n"
             "    print('Host key verification failed.', file=log)\n"

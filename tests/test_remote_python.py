@@ -38,7 +38,7 @@ class RemotePythonTest(unittest.TestCase):
 
     def launch(self, python=None):
         config = {"system": "example", "module_init": "/tmp/with spaces and 'quote'"}
-        argv = shlex.split(inventory.remote_probe_command(config, python))
+        argv = shlex.split(inventory.remote_probe_command(config, python, login_shell=False))
         run = subprocess.run(argv, input="probe body\n", stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                              universal_newlines=True, env={"PATH": str(self.root)}, timeout=5)
         if run.returncode == 0:
@@ -70,12 +70,55 @@ class RemotePythonTest(unittest.TestCase):
         self.assertEqual(self.launch(), (0, str(minimum)))
         self.assertEqual(self.launch("python3"), (86, None))
 
-    def test_login_shell_runs_selection_inside_single_command(self):
-        regular = shlex.split(inventory.remote_probe_command({}, "python3", False))
-        login = shlex.split(inventory.remote_probe_command({}, "python3", True))
-        self.assertEqual(regular[:2], ["/bin/sh", "-c"])
-        self.assertEqual(login[:2], ["bash", "-lc"])
-        self.assertEqual(regular[2:], login[2:])
+    def test_default_remote_login_preserves_probe_and_module_function(self):
+        # Use a controlled site profile in a real noninteractive Bash login.
+        # Host-wide profiles on the machine running this test can reset HOME.
+        bash = shutil.which("bash")
+        shim = self.root / "bash"
+        profile = self.root / "profile"
+        shim.write_text("#!/bin/sh\n"
+                        'if [ "$1" = -lc ]; then export BASH_ENV="$TEST_LOGIN_PROFILE"; fi\n'
+                        'exec ' + shlex.quote(bash) + ' --noprofile "$@"\n')
+        shim.chmod(0o700)
+        profile.write_text("""
+unset BASH_ENV
+echo 'example site welcome' >&2
+read -r unused
+module() { _module_raw "$@"; }
+_module_raw() {
+    case "$*" in
+        "-t avail") printf '%s\\n' 'site/MATLAB/R2024a' 'site/Tecplot/2025R2' ;;
+        show*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+""")
+        config = {"system": "sample", "applications": inventory.read_json(inventory.HERE / "catalog.json")["applications"]}
+        command = inventory.remote_probe_command(config, sys.executable)
+        env = dict(os.environ, PATH=str(self.root) + os.pathsep + os.environ["PATH"],
+                   TEST_LOGIN_PROFILE=str(profile))
+        with open(inventory.__file__, "rb") as source:
+            proc = subprocess.run(shlex.split(command), stdin=source, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, env=env, timeout=10)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertNotIn(b"example site welcome", proc.stderr)
+        lines = proc.stdout.decode("utf8").splitlines()
+        frame, = [line[len(inventory.FRAME):] for line in lines if line.startswith(inventory.FRAME)]
+        snapshot = json.loads(frame)
+        self.assertEqual(snapshot["available_module_count"], 2)
+        self.assertEqual(snapshot["applications"]["matlab"]["records"][0]["module"], "site/MATLAB/R2024a")
+        self.assertEqual(snapshot["applications"]["tecplot"]["records"][0]["module"], "site/Tecplot/2025R2")
+
+    def test_cli_can_override_a_single_sites_startup_setting(self):
+        for flags, setting, login in (([], {}, True), ([], {"login_shell": False}, False),
+                                      (["--login-shell"], {"login_shell": False}, True),
+                                      (["--no-login-shell"], {}, False)):
+            with self.subTest(flags=flags, setting=setting):
+                args = inventory.parser().parse_args(["fleet", "--out", "unused", "--batch"] + flags)
+                with patch.object(inventory, "stream_ssh", return_value=(1, [], b"", "")) as run, \
+                     contextlib.redirect_stderr(io.StringIO()):
+                    inventory.remote("fixture", dict(setting, host="fixture"), {}, args)
+                self.assertEqual("-lc" in shlex.split(run.call_args[0][0][-1]), login)
 
     @unittest.skipUnless(shutil.which("tcsh"), "tcsh unavailable")
     def test_tcsh_login_can_launch_probe_without_consuming_stdin(self):
