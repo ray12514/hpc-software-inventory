@@ -30,7 +30,8 @@ STAGE = "HPC_SOFTWARE_INVENTORY_STAGE:"
 PYTHON_INFO = "HPC_SOFTWARE_INVENTORY_PYTHON:"
 PROBE_STAGES = {"started": "Remote Python started", "avail": "Listing available modules",
                 "spider": "Checking the module hierarchy", "show": "Reading module definition",
-                "load": "Checking module load"}
+                "load": "Checking module load", "libraries": "Inspecting bundled libraries",
+                "component_cves": "Checking packaged components with the site vulnerability database"}
 HERE = Path(__file__).resolve().parent
 NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.+/@=-]*$")
 SYSTEM = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
@@ -70,7 +71,20 @@ printf '\0INV_MODULE_ENV\0%s\0%s\0%s\0' "$inv_backend" "$inv_init_source" "${MOD
 module "$@"
 '''
 RESOLVE = r'''
-name=$1; shift
+name=$1; inv_capture_loader=$2; shift 2
+inv_read_loader_path() {
+    local declaration
+    inv_loader_path=
+    declaration=$(declare -p LD_LIBRARY_PATH 2>/dev/null) || return 0
+    # A shell-local variable is invisible to an application launched here.
+    case "${declaration%% LD_LIBRARY_PATH*}" in
+        *x*) inv_loader_path=$LD_LIBRARY_PATH ;;
+    esac
+}
+if [ "$inv_capture_loader" = yes ]; then
+    inv_read_loader_path
+    inv_loader_before=$inv_loader_path
+fi
 for exe in "$@"; do
     printf 'INV_BEFORE\t%s\t%s\n' "$exe" "$(type -P -- "$exe" || true)"
 done
@@ -86,6 +100,10 @@ done
 for var in $INV_ROOT_VARS; do
     printf 'INV_ROOT\t%s\t%s\n' "$var" "${!var-}"
 done
+if [ "$inv_capture_loader" = yes ]; then
+    inv_read_loader_path
+    printf '\0INV_LD_LIBRARY_PATH\0%s\0%s\0' "$inv_loader_before" "$inv_loader_path"
+fi
 '''
 
 def now():
@@ -300,8 +318,28 @@ def executables_at(dirs, names):
     return found, unresolved
 
 
-def resolve_module(name, app, init, timeout):
-    status, output = module_call([name, *app["executables"]], init, timeout, RESOLVE, app.get("root_variables", []))
+def resolve_module(name, app, init, timeout, loader_context=False):
+    args = [name, "yes" if loader_context else "no", *app["executables"]]
+    status, output = module_call(args, init, timeout, RESOLVE, app.get("root_variables", []))
+    loader = {}
+    if loader_context and status == "ok":
+        prefix, marker, values = output.rpartition("\0INV_LD_LIBRARY_PATH\0")
+        if marker and values.count("\0") == 2:
+            output = prefix
+            old, new, _ = values.split("\0", 2)
+            inherited = set(re.split(r"[:;]", old))
+            directories, omitted = [], False
+            for directory in re.split(r"[:;]", new) if new else ():
+                if (not directory.startswith("/") or "$" in directory or not directory.isprintable()
+                        or len(directory) > 1024):
+                    omitted = True
+                elif directory not in directories:
+                    if len(directories) < 64:
+                        directories.append(directory)
+                    else:
+                        omitted = True
+            loader = {"ld_library_path": directories, "ld_library_path_omitted": omitted,
+                      "ld_library_path_added": [d for d in directories if d not in inherited]}
     before, after, loaded_before, loaded_after, roots, root_before = {}, {}, [], [], [], {}
     for line in output.splitlines():
         parts = line.split("\t")
@@ -324,7 +362,7 @@ def resolve_module(name, app, init, timeout):
                                    evidence="loaded_path_changed" if changed else "preexisting_path",
                                    before=before.get(exe) or None))
     base = module_base(name, app["module_names"])
-    return {"status": status, "executables": result, "roots": roots if status == "ok" else [],
+    return {"status": status, "executables": result, "roots": roots if status == "ok" else [], **loader,
             "matching_loaded_labels": [m for m in loaded_after if base and
                                        (module_base(m, app["module_names"]) or "").casefold() == base.casefold()],
             "already_loaded": name in loaded_before}
@@ -376,6 +414,490 @@ def open_observed_regular(info):
                 or not os.path.samestat(current, os.stat(info["path"]))):
             raise OSError("File changed during collection.")
         yield stream
+
+
+# Static bundle inspection uses only the bytes of regular files under a product root.
+BUNDLE_MAX_ENTRIES = 200000
+BUNDLE_MAX_FILES = 6000
+BUNDLE_MAX_RECORD_BYTES = 12 * 1024 * 1024
+BUNDLE_MAX_HASH_BYTES = 512 * 1024 * 1024
+BUNDLE_MAX_FILE_HASH = 256 * 1024 * 1024
+BUNDLE_SHARED_NAME = re.compile(r"\.so(?:\.[^/]*)?$", re.I)
+BUNDLE_FFMPEG_NAME = re.compile(
+    r"^(lib(?:avcodec|avdevice|avfilter|avformat|avutil|swresample|swscale|postproc|ffmpeg))"
+    r"(?:[-_.][a-z0-9_.+-]+)?\.so(?:\.[a-z0-9_.+-]+)?$", re.I)
+BUNDLE_HELPER_NAME = re.compile(r"^(?:[a-z0-9]+[-_])?(ffmpeg|ffprobe|ffplay|avconv|avprobe)(?:[-.][0-9][0-9.]*)?$", re.I)
+BUNDLE_FFMPEG_BANNER = re.compile(
+    rb"\x00(%s|ffmpeg|ffprobe|ffplay) version n?([0-9]{1,2}\.[0-9]{1,3}(?:\.[0-9]{1,3})?)"
+    rb"(?=\x00| Copyright \(c\) )")
+
+
+def ffmpeg_component(name):
+    """Identify a candidate by its basename. A SONAME is not an upstream release."""
+    leaf = os.path.basename(name)
+    match = BUNDLE_FFMPEG_NAME.fullmatch(leaf) or BUNDLE_HELPER_NAME.fullmatch(leaf)
+    return match.group(1).lower() if match else ""
+
+
+def elf_dynamic_metadata(stream, size):
+    """Read loader metadata without executing an ELF or requiring binutils on the host."""
+    import struct
+
+    def read_at(offset, count):
+        if offset < 0 or offset + count > size:
+            raise ValueError("file bounds")
+        stream.seek(offset)
+        data = stream.read(count)
+        if len(data) != count:
+            raise ValueError("short read")
+        return data
+
+    result = {"status": "not_elf", "needed": [], "rpath": [], "runpath": []}
+    if stream.read(4) != b"\x7fELF":
+        return result
+    try:
+        ident = read_at(0, 16)
+        if ident[4] not in (1, 2) or ident[5] not in (1, 2) or ident[6] != 1:
+            result["status"] = "unsupported"
+            return result
+        wide = ident[4] == 2
+        endian = "<" if ident[5] == 1 else ">"
+        header = struct.Struct(endian + ("HHIQQQIHHHHHH" if wide else "HHIIIIIHHHHHH"))
+        hdr = header.unpack(read_at(16, header.size))
+        object_type, phoff, phsize, phnum = hdr[0], hdr[4], hdr[8], hdr[9]
+        if object_type not in (2, 3):
+            result["status"] = "not_loadable"
+            return result
+        ph = struct.Struct(endian + ("IIQQQQQQ" if wide else "IIIIIIII"))
+        dyn = struct.Struct(endian + ("qQ" if wide else "iI"))
+        if phnum > 256 or phsize > 256:
+            result["status"] = "limit"
+            return result
+        if phnum and (phsize < ph.size or phoff < 16 + header.size):
+            raise ValueError("invalid program header")
+        loads, dynamic = [], None
+        executable = object_type == 2
+        headers = read_at(phoff, phnum * phsize)
+        for i in range(phnum):
+            fields = ph.unpack_from(headers, i * phsize)
+            kind = fields[0]
+            offset, vaddr, length = (fields[2], fields[3], fields[5]) if wide else (fields[1], fields[2], fields[4])
+            if kind in (1, 2) and offset + length > size:
+                raise ValueError("invalid segment")
+            if kind == 1:
+                loads.append((vaddr, offset, length))
+            elif kind == 2:
+                dynamic = (offset, length)
+            elif kind == 3:
+                executable = True
+        result["object"] = "executable" if executable else "shared"
+        if dynamic is None:
+            result["status"] = "ok"
+            return result
+        offset, length = dynamic
+        if length > 65536:
+            result["status"] = "limit"
+            return result
+        if not length or length % dyn.size:
+            raise ValueError("invalid dynamic segment")
+        strings, string_size, tags = None, None, []
+        for tag, value in dyn.iter_unpack(read_at(offset, length)):
+            if tag == 0:
+                break
+            if tag == 5:
+                strings = value
+            elif tag == 10:
+                string_size = value
+            elif tag in (1, 14, 15, 29):
+                tags.append((tag, value))
+        else:
+            raise ValueError("unterminated dynamic segment")
+        if len(tags) > 128:
+            result["status"] = "limit"
+            return result
+        if tags:
+            if strings is None or string_size is None:
+                raise ValueError("missing string table")
+            source = next((off + strings - addr for addr, off, n in loads
+                           if addr <= strings and strings + string_size <= addr + n), None)
+            if source is None:
+                raise ValueError("unmapped string table")
+            for tag, position in tags:
+                if position >= string_size:
+                    raise ValueError("invalid string index")
+                raw = read_at(source + position, min(2048, string_size - position))
+                if b"\0" not in raw:
+                    raise ValueError("unterminated or oversized string")
+                value = raw.split(b"\0", 1)[0].decode("utf8")
+                if value and not value.isprintable():
+                    raise ValueError("unprintable dynamic string")
+                if tag == 14:
+                    result["soname"] = value
+                elif tag == 1:
+                    result["needed"].append(value)
+                else:
+                    result["rpath" if tag == 15 else "runpath"].extend(value.split(":"))
+        result["status"] = "ok"
+    except (ValueError, struct.error, UnicodeError):
+        result = {"status": "invalid", "needed": [], "rpath": [], "runpath": []}
+    return result
+
+
+def bundle_license_path(path):
+    return any(re.match(r"^(?:licen[sc]e(?:s|d)?(?:[._-]|$)|licensing(?:[._-]|$))", part, re.I)
+               or part.lower().endswith((".lic", ".licence", ".license", ".pem", ".key"))
+               for part in Path(path).parts)
+
+
+GRYPE_OUTPUT_LIMIT = 32 * 1024 * 1024
+GRYPE_MATCH_LIMIT = 250
+
+
+def parse_grype_report(report, bom):
+    """Extract bounded evidence. The Grype match document omits unaffected packages."""
+    def text_field(value, limit=256):
+        return value if isinstance(value, str) and value.isprintable() and len(value) <= limit else ""
+
+    descriptor = report["descriptor"]
+    matches = report["matches"]
+    components = bom.get("components", [])
+    if (descriptor.get("name") != "grype" or not isinstance(matches, list)
+            or bom.get("bomFormat") != "CycloneDX" or not isinstance(components, list)):
+        raise ValueError("unsupported scanner document")
+    # Syft includes evidence files (e.g. Python METADATA and RECORD) in
+    # CycloneDX alongside the packages they describe.
+    package_count = sum(bool(c["type"] != "file" and c.get("name")) for c in components)
+    db = descriptor.get("db") or {}
+    database = db.get("status") if isinstance(db.get("status"), dict) else db
+    provenance = {}
+    for key in ("built", "schemaVersion", "checksum"):
+        value = database.get(key)
+        if isinstance(value, (str, int)) and text_field(str(value)):
+            provenance[key] = str(value)
+    if isinstance(db.get("providers"), dict):
+        provenance["provider_count"] = len(db["providers"])
+    rows = []
+    for match in matches[:GRYPE_MATCH_LIMIT]:
+        vuln, pkg = match["vulnerability"], match["artifact"]
+        advisory, package = text_field(vuln.get("id")), text_field(pkg.get("name"))
+        if not advisory or not package:
+            raise ValueError("missing advisory or package")
+        fix = vuln.get("fix") or {}
+        rows.append({"id": advisory, "package": package, "version": text_field(pkg.get("version")),
+                     "severity": text_field(vuln.get("severity")), "fix_state": text_field(fix.get("state")),
+                     "fix_versions": [v for v in (fix.get("versions") or [])[:8] if text_field(v)],
+                     "locations": [p for p in [text_field(loc.get("path"), 1024)
+                                               for loc in (pkg.get("locations") or [])[:8]] if p],
+                     "related_cves": [v["id"] for v in (match.get("relatedVulnerabilities") or [])[:8]
+                                      if re.fullmatch(r"CVE-\d{4}-\d{4,}", text_field(v.get("id")))]})
+    if rows and not package_count:
+        raise ValueError("inconsistent package inventory")
+    status = "candidates" if rows else ("no_matches" if package_count else "no_packages_identified")
+    if database.get("valid") is False:
+        status = "database_unavailable"
+    elif provenance.get("provider_count") == 0:
+        status = "database_empty"
+    return {"status": status, "scanner": "Grype", "scanner_version": text_field(descriptor.get("version")),
+            "database": provenance, "identified_components": package_count, "match_count": len(matches),
+            "omitted_matches": len(matches) - len(rows), "matches": rows}
+
+
+def scan_component_cves(root, timeout):
+    """Match packages in a validated product directory against the local Grype database."""
+    import signal
+    try:
+        import resource
+    except ImportError:
+        return {"status": "scanner_unsupported", "scanner": "Grype"}
+    binary = shutil.which("grype")
+    if not binary:
+        return {"status": "scanner_unavailable", "scanner": "Grype"}
+    # Keep the site DB cache, without loading user/project output, VEX, proxy
+    # or network configuration. All transient reports stay in a private cwd.
+    root = os.path.realpath(str(root))
+    binary = os.path.realpath(binary)
+    if os.path.commonpath((root, binary)) == root:
+        return {"status": "scanner_inside_root", "scanner": "Grype"}
+    env = {k: os.environ[k] for k in ("HOME", "PATH", "XDG_CACHE_HOME", "GRYPE_DB_CACHE_DIR") if k in os.environ}
+    for key in ("XDG_CACHE_HOME", "GRYPE_DB_CACHE_DIR"):
+        if env.get(key):
+            env[key] = os.path.abspath(os.path.expanduser(env[key]))
+    env.update(GRYPE_DB_AUTO_UPDATE="false", GRYPE_CHECK_FOR_APP_UPDATE="false",
+               GRYPE_EXTERNAL_SOURCES_ENABLE="false", GRYPE_EXTERNAL_SOURCES_MAVEN_SEARCH_MAVEN_UPSTREAM="false",
+               SYFT_CHECK_FOR_APP_UPDATE="false", SYFT_JAVA_USE_NETWORK="false",
+               SYFT_JAVA_RESOLVE_TRANSITIVE_DEPENDENCIES="false", SYFT_GOLANG_SEARCH_REMOTE_LICENSES="false",
+               SYFT_JAVASCRIPT_SEARCH_REMOTE_LICENSES="false")
+
+    def bound_files():
+        _, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+        size = GRYPE_OUTPUT_LIMIT if hard == resource.RLIM_INFINITY else min(hard, GRYPE_OUTPUT_LIMIT)
+        resource.setrlimit(resource.RLIMIT_FSIZE, (size, size))
+
+    status = "scanner_failed"
+    try:
+        with tempfile.TemporaryDirectory(prefix="inventory-grype-") as work:
+            env["TMPDIR"] = work
+            cache = env.get("GRYPE_DB_CACHE_DIR") or os.path.join(
+                env.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "grype", "db")
+            env["GRYPE_DB_CACHE_DIR"] = cache
+            work = Path(work)
+            config = work / "config.yaml"
+            config.write_text("{}\n")
+            command = [binary, "dir:" + str(root), "--config", str(config), "-o", "json=matches.json",
+                       "-o", "cyclonedx-json=packages.json"]
+            # Grype passes these directory-source globs to its Syft cataloger.
+            for pattern in ("**/[Ll][Ii][Cc][Ee][Nn][CcSs][Ee]*", "**/[Ll][Ii][Cc][Ee][Nn][Ss][Ii][Nn][Gg]*",
+                            "**/*.[Ll][Ii][Cc]", "**/*.[Ll][Ii][Cc][Ee][Nn][CcSs][Ee]",
+                            "**/*.[Pp][Ee][Mm]", "**/*.[Kk][Ee][Yy]"):
+                command.extend(["--exclude", pattern, "--exclude", pattern + "/**"])
+            with (work / "diagnostic").open("w+b") as diagnostic:
+                with subprocess.Popen(command, cwd=str(work), env=env, stdin=subprocess.DEVNULL,
+                                      stdout=subprocess.DEVNULL, stderr=diagnostic, start_new_session=True,
+                                      preexec_fn=bound_files) as proc:
+                    try:
+                        code = proc.wait(timeout=timeout)
+                    except subprocess.TimeoutExpired:
+                        try:
+                            os.killpg(proc.pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                        return {"status": "timeout", "scanner": "Grype"}
+                outputs = [work / "matches.json", work / "packages.json"]
+                if (code == -signal.SIGXFSZ or any(p.exists() and p.stat().st_size >= GRYPE_OUTPUT_LIMIT
+                                                    for p in outputs)):
+                    status = "output_limit"
+                elif code:
+                    diagnostic.seek(0)
+                    reason = diagnostic.read(16384).lower()
+                    if b"database" in reason and any(w in reason for w in (b"invalid", b"unavailable", b"not",
+                                                                            b"unable", b"old", b"load", b"exist")):
+                        status = "database_unavailable"
+                else:
+                    status = "invalid_output"
+                    return parse_grype_report(read_json(outputs[0]), read_json(outputs[1]))
+    except (OSError, subprocess.SubprocessError, KeyError, TypeError, AttributeError, ValueError, RecursionError):
+        pass
+    return {"status": status, "scanner": "Grype"}
+
+
+def scan_bundled_libraries(root, timeout=30):
+    """Inventory named shared libraries, FFmpeg tools and loadable ELFs, under an observed install root."""
+    root = str(root)
+    result = {"root": root, "status": "complete", "files": [], "issues": [], "examined_entries": 0,
+              "omitted_issues": 0, "excluded_license_entries": 0}
+
+    def issue(path, reason, partial=True):
+        if partial:
+            result["status"] = "partial"
+        if len(result["issues"]) < 128:
+            result["issues"].append({"path": path, "reason": reason})
+        else:
+            result["omitted_issues"] += 1
+
+    if not os.path.isabs(root) or not root.isprintable():
+        result["status"] = "unsafe_root"
+        return result
+    try:
+        top = Path(root).resolve(strict=True)
+        base = os.stat(str(top))
+    except (OSError, RuntimeError, ValueError):
+        result["status"] = "unavailable"
+        return result
+    result["root"] = str(top)
+    system_dirs = {"/usr", "/usr/local", "/usr/share", "/usr/lib", "/usr/lib64", "/private/tmp",
+                   "/usr/local/share", "/usr/local/lib", "/usr/local/lib64", "/var/tmp", str(Path.home())}
+    reserved = ("/etc", "/dev", "/proc", "/sys", "/boot", "/run", "/bin", "/sbin", "/usr/bin",
+                "/usr/sbin", "/usr/lib", "/usr/lib64", "/usr/include", "/usr/local/bin", "/usr/local/sbin",
+                "/lib", "/lib64")
+    if (not stat.S_ISDIR(base.st_mode) or len(top.parts) < 3 or str(top) in system_dirs
+            or top.name.casefold() in {"apps", "software", "opt", "home", "modulefiles", "modules", "spack", "packages"}
+            or any(str(top) == v or str(top).startswith(v + "/") for v in reserved)
+            or bundle_license_path(str(top))):
+        result["status"] = "unsafe_root"
+        return result
+    deadline = time.monotonic() + timeout
+    hashed, record_bytes, cache = 0, 0, {}
+    pending = [str(top)]
+
+    def record(item):
+        nonlocal record_bytes
+        record_bytes += len(json.dumps(item, separators=(",", ":")))
+        if record_bytes > BUNDLE_MAX_RECORD_BYTES:
+            issue(item["path"], "record_byte_limit")
+            return False
+        result["files"].append(item)
+        return True
+
+    def inspect(path, real, info, link_target, directory_fd):
+        nonlocal hashed
+        family = ffmpeg_component(path) or ffmpeg_component(real)
+        shared = bool(BUNDLE_SHARED_NAME.search(path.rsplit("/", 1)[-1]) or BUNDLE_SHARED_NAME.search(real.rsplit("/", 1)[-1]))
+        item = {"path": path, "realpath": real, "component": "ffmpeg" if family else "other",
+                "kind": "shared_library" if shared else "ffmpeg_tool" if family else "elf_executable",
+                "status": "observed", "size": info.st_size}
+        if link_target is not None:
+            item["symlink_target"] = link_target
+        key = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+        try:
+            # Most files in a MATLAB tree are scripts or data. Check magic
+            # against the open parent, avoiding repeated full path resolution.
+            if not shared and not family and link_target is None and os.open in os.supports_dir_fd:
+                fd = os.open(os.path.basename(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                             dir_fd=directory_fd)
+                with os.fdopen(fd, "rb") as probe:
+                    actual = os.fstat(fd)
+                    if not stat.S_ISREG(actual.st_mode) or not os.path.samestat(actual, info):
+                        raise OSError("changed file")
+                    if probe.read(4) != b"\x7fELF":
+                        return None
+            if os.path.realpath(path) != real or os.path.realpath(real) != real:
+                raise OSError("changed path")
+            observation = {"realpath": real, "path": path, "size": info.st_size, "mtime_ns": info.st_mtime_ns}
+            with open_observed_regular(observation) as stream:
+                prior = cache.get(key, {})
+                elf = prior.get("elf") or elf_dynamic_metadata(stream, info.st_size)
+                if not shared and not family and elf["status"] in ("not_elf", "not_loadable"):
+                    return None
+                family = family or ffmpeg_component(elf.get("soname", ""))
+                if family:
+                    item.update(component="ffmpeg", component_name=family)
+                if not shared and elf.get("object") == "shared":
+                    item["kind"] = "shared_library"
+                if elf["status"] != "not_elf":
+                    item["elf"] = elf
+                if elf["status"] not in ("ok", "not_elf", "not_loadable"):
+                    issue(path, "elf_" + elf["status"])
+                if shared and elf["status"] in ("not_elf", "not_loadable"):
+                    issue(path, "named_library_" + elf["status"])
+                digest = prior.get("sha256")
+                helper = family if family in ("ffmpeg", "ffprobe", "ffplay") and elf.get("object") == "executable" else ""
+                hint = prior.get("version_hint") if helper and helper == prior.get("helper") else None
+                if family and not digest:
+                    if info.st_size > BUNDLE_MAX_FILE_HASH or hashed + info.st_size > BUNDLE_MAX_HASH_BYTES:
+                        issue(path, "hash_byte_limit")
+                    else:
+                        stream.seek(0)
+                        sha = hashlib.sha256()
+                        remaining = info.st_size
+                        banner_versions, overlap, credited = set(), b"", False
+                        while remaining and time.monotonic() < deadline:
+                            data = stream.read(min(remaining, 1024 * 1024))
+                            if not data:
+                                raise OSError("short read")
+                            sha.update(data)
+                            if helper and len(banner_versions) < 2:
+                                window = overlap + data
+                                credited = credited or b"the FFmpeg developers" in window
+                                for match in BUNDLE_FFMPEG_BANNER.finditer(window):
+                                    if match[1] in (b"%s", helper.encode("ascii")):
+                                        banner_versions.add(match[2].decode("ascii"))
+                                        if len(banner_versions) == 2:
+                                            break
+                                overlap = window[-128:]
+                            hashed += len(data)
+                            remaining -= len(data)
+                        if remaining:
+                            issue(path, "hash_timeout")
+                        else:
+                            digest = sha.hexdigest()
+                            # Older upstream CLIs concatenate FFMPEG_VERSION into the
+                            # banner. Newer "%s version %s" builds provide no such hint.
+                            if helper and credited and len(banner_versions) == 1:
+                                hint = next(iter(banner_versions))
+                end = os.fstat(stream.fileno())
+                if (end.st_mtime_ns != info.st_mtime_ns or end.st_ctime_ns != info.st_ctime_ns
+                        or end.st_size != info.st_size or not os.path.samestat(end, info)
+                        or not os.path.samestat(end, os.stat(path)) or os.path.realpath(path) != real):
+                    raise OSError("changed file")
+                if digest:
+                    item["sha256"] = digest
+                if hint:
+                    item["version_hint"] = hint
+                cache[key] = {"elf": elf, "sha256": digest, "helper": helper, "version_hint": hint}
+        except (OSError, ValueError):
+            issue(path, "unreadable_or_changed")
+            if not shared and not family:
+                return None
+            item.pop("sha256", None)
+            item.pop("elf", None)
+            item["status"] = "unreadable"
+        return item
+
+    while pending:
+        directory = pending.pop()
+        children = []
+        try:
+            if os.path.realpath(directory) != directory or os.stat(directory).st_dev != base.st_dev:
+                issue(directory, "directory_moved_or_mount")
+                continue
+            with contextlib.ExitStack() as resources:
+                directory_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                resources.callback(os.close, directory_fd)
+                if os.path.realpath(directory) != directory or not os.path.samestat(os.stat(directory), os.fstat(directory_fd)):
+                    issue(directory, "directory_moved_or_mount")
+                    continue
+                entries = resources.enter_context(os.scandir(directory))
+                for entry in entries:
+                    if result["examined_entries"] >= BUNDLE_MAX_ENTRIES or len(result["files"]) >= BUNDLE_MAX_FILES:
+                        issue(directory, "entry_or_record_limit")
+                        return result
+                    if time.monotonic() >= deadline:
+                        issue(directory, "time_limit")
+                        return result
+                    result["examined_entries"] += 1
+                    path = entry.path
+                    if bundle_license_path(entry.name):
+                        result["excluded_license_entries"] += 1
+                        continue
+                    raw_link, real = None, path
+                    try:
+                        raw_link = os.readlink(path) if entry.is_symlink() else None
+                        real = os.path.realpath(path) if raw_link is not None else path
+                        inside = os.path.commonpath([str(top), real]) == str(top)
+                        if not inside or bundle_license_path(os.path.relpath(real, str(top))):
+                            reason = "outside_root" if not inside else "excluded_license_target"
+                            issue(path, reason)
+                            info = None
+                        else:
+                            info = entry.stat(follow_symlinks=True)
+                            reason = "non_regular"
+                        if info is not None and info.st_dev != base.st_dev:
+                            issue(path, "mount_boundary")
+                            continue
+                        if info is not None and stat.S_ISDIR(info.st_mode):
+                            if raw_link is not None:
+                                issue(path, "internal_directory_link", partial=False)
+                            else:
+                                children.append(path)
+                            continue
+                        if info is not None and stat.S_ISREG(info.st_mode):
+                            item = inspect(path, real, info, raw_link, directory_fd)
+                            if item and not record(item):
+                                return result
+                            continue
+                    except OSError as exc:
+                        reason = {errno.ENOENT: "dangling", errno.ELOOP: "symlink_loop"}.get(exc.errno, "unreadable")
+                        issue(path, reason)
+                    family = ffmpeg_component(entry.name)
+                    if family or BUNDLE_SHARED_NAME.search(entry.name):
+                        if reason == "non_regular":
+                            issue(path, reason)
+                        item = {"path": path, "realpath": real, "status": reason,
+                                "kind": "shared_library" if BUNDLE_SHARED_NAME.search(entry.name) else "ffmpeg_tool",
+                                "component": "ffmpeg" if family else "other"}
+                        if raw_link is not None:
+                            item["symlink_target"] = raw_link
+                        if family:
+                            item["component_name"] = family
+                        if not record(item):
+                            return result
+        except OSError:
+            issue(directory, "unreadable_directory")
+        # Prefer runtime directories before optional documentation or examples when the scan is bounded.
+        children.sort(key=lambda p: (os.path.basename(p).lower() not in ("bin", "lib", "lib64", "sys", "runtime"), p),
+                      reverse=True)
+        pending.extend(children)
+    return result
 
 
 def simulink_component_evidence(root, physical_root):
@@ -463,7 +985,9 @@ def matlab_metadata_candidates(roots, unresolved=None):
 
 
 def collect(system, applications, module_init="", resolve=False, spider=False, timeout=30,
-            progress=None):
+            progress=None, bundled_libs=False, component_cves=False, bundle_timeout=60):
+    bundled_libs = bundled_libs or component_cves
+    scanned_roots = {}
     result = {"schema": SCHEMA, "system": system, "platform": sys.platform, "collected_at": now(), "status": "ok",
               "scope": "current module environment", "resolution_enabled": resolve, "symlink_traces_collected": True,
               "applications": {}}
@@ -544,7 +1068,7 @@ def collect(system, applications, module_init="", resolve=False, spider=False, t
             if resolve:
                 if progress:
                     progress("load", name)
-                item["resolution"] = resolve_module(name, app, module_init, timeout)
+                item["resolution"] = resolve_module(name, app, module_init, timeout, loader_context=bundled_libs)
             candidates = list(roots) + [r["path"] for r in item.get("resolution", {}).get("roots", [])]
             for e in exe + item.get("resolution", {}).get("executables", []):
                 if e["evidence"] == "preexisting_path":
@@ -563,7 +1087,96 @@ def collect(system, applications, module_init="", resolve=False, spider=False, t
                     item["unresolved_metadata_paths"] = unresolved_metadata
                 item["product_metadata_candidates"] = metadata
                 item["product_metadata"] = metadata[0] if metadata else {}
+            if bundled_libs and app.get("version_scheme") in ("matlab", "tecplot"):
+                if progress:
+                    progress("libraries", name)
+                scans = []
+                for root in product_bundle_roots(item, app):
+                    if root not in scanned_roots:
+                        scan = scan_bundled_libraries(root, timeout=bundle_timeout)
+                        if component_cves and scan["status"] in ("complete", "partial"):
+                            if progress:
+                                progress("component_cves", name)
+                            scan["component_cves"] = scan_component_cves(scan["root"], bundle_timeout)
+                        scanned_roots[root] = scan
+                    scans.append(scanned_roots[root])
+                item["bundled_libraries"] = scans
+                item["ffmpeg_loader_evidence"] = ffmpeg_loader_evidence(scans, item.get("resolution", {}))
+    if bundled_libs:
+        result["bundled_libraries_requested"] = True
+        result["component_cves_requested"] = component_cves
     return result
+
+
+def product_bundle_roots(record, app):
+    """Require release metadata or a product executable under the installation prefix."""
+    roots = []
+    for info in record.get("install_roots", []):
+        if info.get("realpath") and not info.get("unreadable"):
+            roots.append(info["realpath"])
+    xml_roots = {str(Path(m["file"]["realpath"]).parent) for m in record.get("product_metadata_candidates", [])
+                 if m.get("file", {}).get("realpath") and m.get("release")}
+    verified = set(xml_roots)
+    exes = record.get("executables", []) + record.get("resolution", {}).get("executables", [])
+    for exe in exes:
+        if (exe.get("evidence") == "preexisting_path" or exe.get("unreadable")
+                or exe.get("executable") not in app["executables"] or not exe.get("realpath")):
+            continue
+        target = Path(exe["realpath"])
+        if target.parent.name.startswith("bin.") and target.name in app["executables"]:
+            roots.append(str(target.parent.parent))
+        for root in roots:
+            try:
+                relative = target.relative_to(root).parts
+            except ValueError:
+                continue
+            if relative and (len(relative) == 1 or relative[0] == "bin" or relative[0].startswith("bin.")):
+                verified.add(root)
+    return [p for p in dict.fromkeys(roots) if p in verified]
+
+
+def ffmpeg_loader_evidence(scans, resolution):
+    """Locate candidates for direct FFmpeg dependencies; never execute a product's dynamic loader."""
+    evidence = {"references": [], "truncated": False}
+    checked = {}
+    for scan in scans:
+        for consumer in scan.get("files", []):
+            elf = consumer.get("elf", {})
+            if elf.get("status") != "ok":
+                continue
+            origin = os.path.dirname(consumer["realpath"])
+            for needed in dict.fromkeys(elf.get("needed", [])):
+                if not ffmpeg_component(needed):
+                    continue
+                if len(evidence["references"]) >= 512:
+                    evidence["truncated"] = True
+                    return evidence
+                reference = {"consumer": consumer["path"], "needed": needed, "candidates": []}
+                evidence["references"].append(reference)
+                if "/" in needed:
+                    search = [("DT_NEEDED", os.path.dirname(needed))]
+                else:
+                    search = []
+                    if not elf.get("runpath"):
+                        search.extend(("DT_RPATH", p) for p in elf.get("rpath", []))
+                    search.extend(("LD_LIBRARY_PATH", p) for p in resolution.get("ld_library_path", []))
+                    search.extend(("DT_RUNPATH", p) for p in elf.get("runpath", []))
+                for source, directory in search:
+                    if directory == "$ORIGIN" or directory.startswith("$ORIGIN/"):
+                        directory = origin + directory[7:]
+                    elif directory == "${ORIGIN}" or directory.startswith("${ORIGIN}/"):
+                        directory = origin + directory[9:]
+                    if not os.path.isabs(directory) or "$" in directory:
+                        continue
+                    path = os.path.join(directory, os.path.basename(needed))
+                    if path not in checked:
+                        if len(checked) >= 2048:
+                            evidence["truncated"] = True
+                            return evidence
+                        checked[path] = os.path.realpath(path) if os.path.isfile(path) else None
+                    if checked[path]:
+                        reference["candidates"].append({"source": source, "path": path, "realpath": checked[path]})
+    return evidence
 
 
 def release_observation(record, app):
@@ -745,7 +1358,7 @@ def finding_path_evidence(record, confirmed_root):
     return paths
 
 
-def security_assessment(record, app, release_status, maintenance, platform):
+def advisory_assessment(record, app, release_status, maintenance, platform):
     """Evaluate only the reviewed rules against evidence saved on the target system."""
     rules = app.get("advisories", [])
     if not rules:
@@ -841,6 +1454,128 @@ def security_assessment(record, app, release_status, maintenance, platform):
     if any(f["status"] == "affected" for f in findings):
         state = "affected"
     return {"security_status": state, "security_findings": findings}
+
+
+def ffmpeg_loader_finding(record, roots):
+    evidence = record.get("ffmpeg_loader_evidence", {})
+    refs = evidence.get("references", [])
+    if not refs and not evidence.get("truncated"):
+        return None
+    known_roots = {Path(s["root"]) for s in roots if s.get("root")}
+    external, unresolved = [], []
+    for reference in refs:
+        consumer = reference.get("consumer") or ""
+        needed = reference.get("needed") or ""
+        candidates = reference.get("candidates") or []
+        home = known_roots.intersection(Path(consumer).parents)
+        if not candidates and len(unresolved) < 4:
+            unresolved.append({"consumer": consumer, "needed": needed})
+        for candidate in candidates:
+            target = Path(candidate.get("realpath") or "")
+            if not home.intersection(target.parents) and len(external) < 4:
+                external.append({"consumer": consumer, "needed": needed, "source": candidate.get("source"),
+                                 "path": candidate.get("path"), "realpath": candidate.get("realpath")})
+    reasons = []
+    if external:
+        reasons.append("A static search path can select an FFmpeg file outside the consumer's install root.")
+    if unresolved:
+        reasons.append("A declared FFmpeg dependency has no recorded file candidate.")
+    if evidence.get("truncated"):
+        reasons.append("Static lookup reached its evidence limit.")
+    resolution = record.get("resolution") or {}
+    if resolution.get("status") != "ok" or "ld_library_path" not in resolution:
+        reasons.append("The module's loaded library search path is unavailable. Recollect with --resolve --bundled-libs and check the load result.")
+    elif resolution.get("ld_library_path_omitted"):
+        reasons.append("The captured module library search path is incomplete.")
+    if not reasons:
+        return None
+    return {"id": "FFMPEG-LOADER", "component": "ffmpeg", "status": "review_required",
+            "source": "Collected ELF dependencies and loader paths",
+            "action": " ".join(reasons + ["Verify which file the approved site workload uses."]),
+            "external_candidates": external, "unresolved_references": unresolved}
+
+
+def ffmpeg_assessment(record, app):
+    scans = record.get("bundled_libraries")
+    if scans is None and app.get("version_scheme") != "tecplot":
+        return None
+    policy = app.get("ffmpeg_policy", {})
+    affected = {v.lower() for v in policy.get("affected_sha256", [])}
+    approved = {v.lower() for v in policy.get("approved_sha256", [])}
+    roots = []
+    for scan in scans or []:
+        root = Path(scan.get("root") or "")
+        files = []
+        for item in scan.get("files", []):
+            if item.get("component") != "ffmpeg":
+                continue
+            path, target = Path(item.get("path") or ""), Path(item.get("realpath") or "")
+            digest = item.get("sha256") or ""
+            state = "unverified"
+            if (scan.get("status") in ("complete", "partial") and item.get("status") == "observed"
+                    and root.is_absolute() and root != Path(root.anchor) and ".." not in root.parts
+                    and all(root in p.parents and ".." not in p.parts for p in (path, target))
+                    and re.fullmatch(r"[a-fA-F0-9]{64}", digest)):
+                digest = digest.lower()
+                state = "unmatched"
+                if digest in affected:
+                    state = "affected"
+                elif digest in approved:
+                    state = "approved"
+            files.append({"path": item.get("path"), "realpath": item.get("realpath"), "sha256": digest,
+                          "observation": item.get("status"), "hash_assessment": state})
+        roots.append({"root": scan.get("root"), "scan_status": scan.get("status", "unknown"), "files": files})
+
+    states = [item["hash_assessment"] for scan in roots for item in scan["files"]]
+    incomplete = (not roots or any(scan["scan_status"] != "complete" or not scan["files"] for scan in roots)
+                  or any(s in ("unmatched", "unverified") for s in states))
+    # A digest identifies that exact file even when scanning a different file in the tree failed.
+    findings = []
+    source = policy.get("source") or "Local inventory with no site FFmpeg checksum policy supplied"
+    if "affected" in states:
+        findings.append({"id": "BUNDLED-FFMPEG", "component": "ffmpeg", "status": "affected", "source": source,
+                         "action": "The recorded SHA-256 matches a file listed as affected in the site policy. "
+                                   "Remediate that artifact using the approved procedure and rescan."})
+    if incomplete:
+        if scans is None:
+            action = "Recollect this module with --resolve --bundled-libs to inventory its bundled FFmpeg files."
+        elif not roots:
+            action = "Verify this module's installation root and rerun --resolve --bundled-libs."
+        elif not states and all(s["scan_status"] == "complete" for s in roots):
+            action = "No named FFmpeg files were identified in the scanned trees. Verify the vendor manifest and loader dependencies."
+        else:
+            action = "Review incomplete coverage and unverified FFmpeg artifacts against vendor or site-approved hashes."
+        findings.append({"id": "BUNDLED-FFMPEG", "component": "ffmpeg", "status": "review_required",
+                         "source": source, "action": action})
+    for finding in findings:
+        target_states = {"affected"} if finding["status"] == "affected" else {"unmatched", "unverified"}
+        finding["artifact_examples"] = [f["path"] for s in roots for f in s["files"]
+                                        if f["hash_assessment"] in target_states and f["path"]][:4]
+    status = "review_required" if incomplete else "approved_files"
+    if "affected" in states:
+        status = "affected"
+    review = {"status": status, "file_status": status, "source": source, "roots": roots}
+    loader = ffmpeg_loader_finding(record, roots)
+    if loader:
+        findings.append(loader)
+        if status == "approved_files":
+            review["status"] = "review_required"
+    return review, findings
+
+
+def security_assessment(record, app, release_status, maintenance, platform):
+    result = advisory_assessment(record, app, release_status, maintenance, platform)
+    assessed = ffmpeg_assessment(record, app)
+    if assessed is None:
+        return result
+    result["ffmpeg_review"], findings = assessed
+    result["security_findings"].extend(findings)
+    if findings:
+        result["security_status"] = ("affected" if any(f["status"] == "affected" for f in result["security_findings"])
+                                     else "review_required")
+    elif result["security_status"] == "no_rules":
+        result["security_status"] = "approved_files"
+    return result
 
 
 def local_destination(host):
@@ -1247,7 +1982,7 @@ def stream_ssh(ssh, interactive, timeout, module_names, log_pipe=None):
             name, separator, module = payload.partition("\t")
             if name not in PROBE_STAGES or (not stage and name != "started"):
                 return
-            if separator and (name not in ("load", "show") or not NAME.fullmatch(module)
+            if separator and (name not in ("load", "show", "libraries", "component_cves") or not NAME.fullmatch(module)
                               or not module_base(module, module_names)):
                 return
             stage = name
@@ -1335,8 +2070,15 @@ def remote_probe_command(config, configured_python=None, login_shell=True):
 
 def remote(system, site, applications, args):
     host, python = ssh_settings(system, site)
-    config = {"system": system, "applications": applications, "module_init": site.get("module_init", ""),
+    # The remote probe only needs discovery selectors. Keep local policy digests
+    # and advisory text out of the SSH command, including large private catalogs.
+    selectors = {k: {f: a[f] for f in ("version_scheme", "module_names", "executables", "root_variables") if f in a}
+                 for k, a in applications.items()}
+    config = {"system": system, "applications": selectors, "module_init": site.get("module_init", ""),
               "resolve": args.resolve, "spider": args.spider, "timeout": args.module_timeout}
+    component_cves = getattr(args, "component_cves", False)
+    if getattr(args, "bundled_libs", False) or component_cves:
+        config.update(bundled_libs=True, component_cves=component_cves, bundle_timeout=getattr(args, "bundle_timeout", 60))
     login_shell = getattr(args, "login_shell", None)
     if login_shell is None:
         login_shell = site.get("login_shell", True)
@@ -1466,13 +2208,24 @@ def module_environment_fields(snap, apps):
 
 
 def no_security_actions(records):
-    if not any(r.get("security_status") == "no_match" for r in records):
+    assessments = [(r.get("security_status"), r.get("ffmpeg_review", {}).get("status")) for r in records]
+    if any(status == "approved_files" for _, status in assessments):
+        return "The recorded FFmpeg artifacts matched site-approved SHA-256 values. See the coverage by system below."
+    if not any(status == "no_match" for status, _ in assessments):
         return "No installations assessed against an advisory. Check discovery and catalog coverage below."
     return "No catalog actions identified in the collected evidence. See coverage by system below."
 
 
 def security_path_fields(finding):
     """Format only path evidence saved on the collecting system."""
+    if finding.get("component") == "ffmpeg":
+        fields = [("Observed FFmpeg path", p) for p in finding.get("artifact_examples", [])]
+        for item in finding.get("external_candidates", []):
+            fields.append(("External static candidate", "{} needs {}: {} via {} (resolves to {})".format(
+                item["consumer"], item["needed"], item["path"], item["source"], item["realpath"])))
+        for item in finding.get("unresolved_references", []):
+            fields.append(("Unresolved dependency", "{} needs {}".format(item["consumer"], item["needed"])))
+        return fields
     fields = []
     component = finding.get("component_evidence") or {}
     paths = finding.get("path_evidence", [])
@@ -1530,6 +2283,108 @@ def markdown_literal(value):
     return delimiter + " " + text + " " + delimiter
 
 
+def component_cve_report_lines(snapshots, apps, summary_only=False):
+    if not any(s.get("component_cves_requested") for s in snapshots):
+        return "", []
+    lines = ["", "## Packaged-component advisory candidates", "",
+             "Grype matched identified packages against the database installed at each site. "
+             "Review each candidate against the vendor build, backports and reachable features. "
+             "Unidentified libraries and code embedded in other binaries can escape package matching."]
+    status_text = {"scanner_unavailable": "Grype unavailable on the collecting host",
+                   "scanner_unsupported": "Scanner integration unavailable on this platform",
+                   "scanner_inside_root": "The Grype executable resolves inside the product root",
+                   "database_unavailable": "Local database missing, stale or unusable",
+                   "database_empty": "Local database contains no vulnerability providers; no advisory coverage",
+                   "scanner_failed": "Grype failed", "invalid_output": "Scanner output incomplete or unsupported",
+                   "output_limit": "Scanner output exceeded the file-size limit", "timeout": "Scanner timed out",
+                   "no_packages_identified": "No components identified; vulnerability coverage unknown",
+                   "no_matches": "No matches among the identified components", "candidates": "Review candidates"}
+    root_count = coverage_gaps = candidates = 0
+    for snap in snapshots:
+        groups = {}
+        missing = []
+        for app, product in snap.get("applications", {}).items():
+            if app not in apps:
+                continue
+            for record in product.get("records", []):
+                module = record["module"]
+                scans = record.get("bundled_libraries", [])
+                if not scans:
+                    missing.append(module)
+                for scan in scans:
+                    modules, _ = groups.setdefault(scan["root"], ([], scan.get("component_cves", {})))
+                    if module not in modules:
+                        modules.append(module)
+        lines.extend(["", "### " + markdown_literal(snap["system"]), ""])
+        if not groups:
+            lines.append("No installation root with a package assessment in this snapshot.")
+        coverage_gaps += len(missing) or int(not groups)
+        if missing:
+            lines.append("Modules without an assessed root: " + ", ".join(map(markdown_literal, missing)) + ".")
+        for root, (modules, scan) in groups.items():
+            root_count += 1
+            candidates += scan.get("match_count", 0)
+            coverage_gaps += int(scan.get("status") not in ("candidates", "no_matches"))
+            if summary_only:
+                continue
+            lines.extend(["", "- " + markdown_literal(root) + " (" + ", ".join(map(markdown_literal, modules)) + ") — "
+                          + status_text.get(scan.get("status"), "No package assessment for this root") + "."])
+            if "match_count" not in scan:
+                continue
+            lines.append("  - {} identified packages, {} advisory matches. Grype {}. Database build {}.".format(
+                scan["identified_components"], scan["match_count"], markdown_literal(scan.get("scanner_version") or "unknown"),
+                markdown_literal(scan.get("database", {}).get("built") or "unreported")))
+            for row in scan["matches"][:20]:
+                label = " ".join(map(markdown_literal, (row["id"], row["severity"] or "unknown severity",
+                                                        row["package"], row["version"] or "unknown version")))
+                fix = ", ".join(row["fix_versions"]) or row["fix_state"] or "unspecified"
+                locations = ", ".join(map(markdown_literal, row["locations"])) or "unreported"
+                cves = [row["id"]] if re.fullmatch(r"CVE-\d{4}-\d{4,}", row["id"]) else row["related_cves"]
+                refs = " ".join("[{}](https://nvd.nist.gov/vuln/detail/{})".format(c, c) for c in cves)
+                lines.append("  - " + label + ". Fix: " + markdown_literal(fix) + ". Locations: " + locations + ". " + refs)
+            if scan["match_count"] > 20:
+                lines.append("  - First 20 matches shown. The snapshot retained {} of {}.".format(
+                    len(scan["matches"]), scan["match_count"]))
+    summary = ("Package scan: {} advisory {} across {} installation {}. {} coverage {} {} review."
+               .format(candidates, "candidate" if candidates == 1 else "candidates",
+                       root_count, "root" if root_count == 1 else "roots", coverage_gaps,
+                       "gap" if coverage_gaps == 1 else "gaps", "requires" if coverage_gaps == 1 else "require"))
+    return summary, lines
+
+
+def ffmpeg_report_lines(records):
+    reviewed = [row for row in records if row.get("ffmpeg_review")]
+    if not reviewed:
+        return []
+    lines = ["", "## Bundled FFmpeg evidence", "",
+             "Each hash decision applies to one observed artifact and the site's configured policy. "
+             "The library inventory is in `bundled-libraries.csv`. See `ffmpeg_loader_evidence` in "
+             "`snapshot.json` for declared dependencies and static loader candidates. Runtime selection requires separate evidence."]
+    labels = {"affected": "site-listed affected file", "unverified": "unverified file",
+              "unmatched": "SHA-256 absent from the site policy", "approved": "site-approved SHA-256"}
+    for row in reviewed:
+        review = row["ffmpeg_review"]
+        heading = " · ".join(markdown_literal(value) for value in (row["system"], row["module"]))
+        lines.extend(["", "### " + heading, ""])
+        if row.get("observed_release"):
+            lines.append("Release " + markdown_literal(row["observed_release"]) + " (" +
+                         markdown_literal(row.get("release_evidence", "unknown")) + ").")
+        lines.extend(["Review source: " + markdown_literal(review["source"]), ""])
+        if not review["roots"]:
+            lines.append("No installation root was scanned for this module.")
+        for scan in review["roots"]:
+            files = scan["files"]
+            lines.append("- " + markdown_literal(scan["root"]) + " — " + markdown_literal(scan["scan_status"])
+                         + ", {} FFmpeg artifact paths.".format(len(files)))
+            examples = sorted(files, key=lambda item: (list(labels).index(item["hash_assessment"]), item["path"] or ""))
+            for item in examples[:4]:
+                lines.append("  - " + markdown_literal(item["path"]) + " — " + labels[item["hash_assessment"]]
+                             + (" " + markdown_literal(item["sha256"]) if item["sha256"] else ""))
+            if len(files) > 4:
+                lines.append("  - All {} paths and their hash decisions are in `assessment.json`.".format(len(files)))
+    return lines
+
+
 def summary_rows(snapshots, apps, records):
     summary = []
     for snap in snapshots:
@@ -1562,6 +2417,7 @@ def summary_rows(snapshots, apps, records):
             assessments = [r.get("security_status") for r in subset if r.get("module")]
             security_counts = []
             for key, caption in (("affected", "Affected"), ("review_required", "Review required"),
+                                 ("approved_files", "Recorded FFmpeg files match site approvals"),
                                  ("no_match", "No matching catalog rule"), ("no_rules", "No advisory rules configured")):
                 count = assessments.count(key)
                 if count:
@@ -1615,6 +2471,10 @@ def html_report(records, summary, apps, catalog, snapshots):
                             esc(finding["action"]), evidence])
     security = (table(["System", "Module", "Assessment", "Advisory", "Action", "Filesystem evidence"], actions)
                 if actions else "<p>" + esc(no_security_actions(records)) + "</p>")
+    package_summary, _ = component_cve_report_lines(snapshots, apps, summary_only=True)
+    if package_summary:
+        security = ("<p>" + esc(package_summary) + ' <a href="report.md">Review package evidence in report.md</a>.</p>'
+                    + security)
     details = []
     detail_keys = ("module_version", "default_for", "modulefile", "modulefile_realpath", "modulefile_sha256",
                    "listed_modulepaths", "alias_targets", "install_roots", "install_realpaths", "executables", "executable_realpaths",
@@ -1739,6 +2599,9 @@ def terminal_report(snapshots, apps, catalog, width=100, color=False):
     add("Release and update comparisons are evidence-based; unknowns are not patch certification.", tone="muted")
     add()
     add("SECURITY ACTIONS", tone="heading")
+    package_summary, _ = component_cve_report_lines(snapshots, apps, summary_only=True)
+    if package_summary:
+        add(package_summary + " See the packaged-component evidence in report.md.")
     actions = [(r, finding) for r in computed.values() for finding in r.get("security_findings", [])]
     for r, finding in actions:
         tone = "error" if finding["status"] == "affected" else "review"
@@ -1749,7 +2612,7 @@ def terminal_report(snapshots, apps, catalog, width=100, color=False):
             field(caption, value)
         field("Source", finding.get("source"))
     if not actions:
-        add(no_security_actions(computed.values()))
+        add(("Catalog review: " if package_summary else "") + no_security_actions(computed.values()))
 
     for snap in snapshots:
         system = snap["system"]
@@ -1886,6 +2749,13 @@ def terminal_report(snapshots, apps, catalog, width=100, color=False):
     return "\n".join(lines) + "\n"
 
 
+def positive_seconds(value):
+    seconds = int(value)
+    if seconds < 1:
+        raise argparse.ArgumentTypeError("timeout must be a positive number of seconds")
+    return seconds
+
+
 def width_arg(value):
     width = int(value)
     if not 48 <= width <= 240:
@@ -1893,20 +2763,48 @@ def width_arg(value):
     return width
 
 
+def write_bundled_manifest(path, snapshots, apps):
+    fields = ("system application module root scan_status kind component path realpath "
+              "file_status sha256 version_hint symlink_target soname needed rpath runpath elf_status").split()
+    with path.open("w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=fields)
+        writer.writeheader()
+        for snapshot in snapshots:
+            for app_id in apps:
+                for record in snapshot.get("applications", {}).get(app_id, {}).get("records", []):
+                    for scan in record.get("bundled_libraries", []):
+                        common = {"system": snapshot["system"], "application": app_id, "module": record["module"],
+                                  "root": scan.get("root"), "scan_status": scan.get("status")}
+                        for item in scan.get("files", []):
+                            elf = item.get("elf", {})
+                            row = {k: item.get(k) for k in (
+                                "kind", "component", "path", "realpath", "sha256", "version_hint", "symlink_target")}
+                            row.update(common, file_status=item.get("status"), elf_status=elf.get("status"),
+                                       soname=elf.get("soname"))
+                            for key in ("needed", "rpath", "runpath"):
+                                row[key] = json.dumps(elf.get(key, []), ensure_ascii=False)
+                            writer.writerow(row)
+
+
 def report(snapshots, apps, catalog, dest, show_terminal=False, width=None, color=False):
     dest = Path(dest)
     dest.mkdir(parents=True, exist_ok=True)
-    fields = ("system site application module security_status security_findings module_version latest_release status release_evidence observed_release installed_update update_evidence latest_update_for_release latest_build_for_release build_status maintenance_status maintenance_reviewed maintenance_source availability default_for modulefile modulefile_realpath modulefile_sha256 listed_modulepaths path_dirs alias_targets install_roots install_realpaths executables executable_realpaths preexisting_executables product_release product_version product_description show_status resolution_status").split()
+    fields = ("system site application module security_status security_findings ffmpeg_review module_version latest_release status release_evidence observed_release installed_update update_evidence latest_update_for_release latest_build_for_release build_status maintenance_status maintenance_reviewed maintenance_source availability default_for modulefile modulefile_realpath modulefile_sha256 listed_modulepaths path_dirs alias_targets install_roots install_realpaths executables executable_realpaths preexisting_executables product_release product_version product_description show_status resolution_status").split()
     records = list(rows(snapshots, apps))
+    write_bundled_manifest(dest / "bundled-libraries.csv", snapshots, apps)
     summary = summary_rows(snapshots, apps, records)
     with (dest / "inventory.csv").open("w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=fields)
         writer.writeheader()
         for row in records:
-            writer.writerow(dict(row, security_findings=json.dumps(row.get("security_findings", []), ensure_ascii=False)))
+            writer.writerow(dict(row, security_findings=json.dumps(row.get("security_findings", []), ensure_ascii=False),
+                                 ffmpeg_review=json.dumps(row["ffmpeg_review"], ensure_ascii=False) if "ffmpeg_review" in row else ""))
     lines = ["# Application module inventory", "", "Vendor release baseline reviewed: " + catalog.get("reviewed", "unknown"), "",
              "Release and maintenance comparisons use the reviewed vendor baselines. Security findings use the advisory rules in the catalog. Module labels and installation-path hints are provisional.", "",
              "## Security actions", ""]
+    package_summary, package_lines = component_cve_report_lines(snapshots, apps)
+    if package_summary:
+        lines.extend([package_summary + " [Package scan evidence](#packaged-component-advisory-candidates).", ""])
     actions = [(r, finding) for r in records for finding in r.get("security_findings", [])]
     if actions:
         lines += ["| System | Module | Assessment | Advisory | Action | Install root (confirmed) | Source |", "|---|---|---|---|---|---|---|"]
@@ -1924,7 +2822,9 @@ def report(snapshots, apps, catalog, dest, show_terminal=False, width=None, colo
                 for label, value in fields:
                     lines.append("- **" + label + "** " + markdown_literal(value))
     else:
-        lines.append(no_security_actions(records))
+        lines.append(("Catalog review: " if package_summary else "") + no_security_actions(records))
+    lines.extend(ffmpeg_report_lines(records))
+    lines.extend(package_lines)
     lines += ["", "## Vendor release baseline", "", "| Application | Vendor release | Source |", "|---|---|---|"]
     for a in apps.values():
         lines.append("| " + " | ".join(map(md_cell, [a.get("display"), a.get("latest_release"), a.get("source")])) + " |")
@@ -2060,6 +2960,8 @@ def select_apps(catalog, names):
     if names:
         apps = {a: apps[a] for a in names}
     for app in apps.values():
+        if "ffmpeg_policy" in app:
+            validate_ffmpeg_policy(app["ffmpeg_policy"])
         for rule in app.get("advisories", []):
             validate_advisory(rule, app.get("version_scheme"))
         for value in app["module_names"] + app["executables"]:
@@ -2076,6 +2978,24 @@ def select_apps(catalog, names):
             if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", value):
                 raise ValueError("Invalid root variable: " + value)
     return apps
+
+
+def validate_ffmpeg_policy(policy):
+    if not isinstance(policy, dict) or set(policy) - {"source", "affected_sha256", "approved_sha256"}:
+        raise ValueError("Invalid ffmpeg_policy or unsupported selector")
+    source = policy.get("source")
+    if not isinstance(source, str) or not source.strip() or not source.isprintable():
+        raise ValueError("ffmpeg_policy requires a source identifying the vendor or site review")
+    digests = set()
+    for key in ("affected_sha256", "approved_sha256"):
+        entries = policy.get(key, [])
+        if not isinstance(entries, list) or any(not isinstance(v, str) or not re.fullmatch(r"[a-fA-F0-9]{64}", v)
+                                                for v in entries):
+            raise ValueError("ffmpeg_policy " + key + " must list exact SHA-256 values")
+        values = {v.lower() for v in entries}
+        if digests.intersection(values):
+            raise ValueError("A single FFmpeg hash cannot be both affected and approved")
+        digests.update(values)
 
 
 def validate_advisory(rule, scheme):
@@ -2123,6 +3043,12 @@ def parser():
         q.add_argument("--color", choices=("auto", "always", "never"), default="auto", help="terminal styling; report.txt is always plain text")
         if name not in ("report", "terminal"):
             q.add_argument("--resolve", action="store_true", help="load selected modules in isolated child shells; never run apps")
+            q.add_argument("--bundled-libs", action="store_true",
+                           help="inventory native libraries and FFmpeg files in observed product installs")
+            q.add_argument("--component-cves", action="store_true",
+                           help="also run the site's installed Grype with its local database; implies --bundled-libs")
+            q.add_argument("--bundle-timeout", type=positive_seconds, default=60,
+                           help="seconds per install root for each library or CVE scan (default 60)")
             q.add_argument("--spider", action="store_true", help="also discover Lmod hidden hierarchy names")
             q.add_argument("--module-timeout", type=int, default=30)
         if name == "local":
@@ -2191,7 +3117,8 @@ def main():
         if args.command == "local":
             if not SYSTEM.fullmatch(args.system):
                 raise ValueError("Invalid system ID")
-            snaps = [collect(args.system, apps, args.module_init, args.resolve, args.spider, args.module_timeout)]
+            snaps = [collect(args.system, apps, args.module_init, args.resolve, args.spider, args.module_timeout,
+                             bundled_libs=args.bundled_libs, component_cves=args.component_cves, bundle_timeout=args.bundle_timeout)]
             if args.site:
                 snaps[0]["site"] = args.site
         elif args.command in ("collect", "fleet"):
@@ -2203,7 +3130,8 @@ def main():
                 if args.ssh_debug:
                     print_ssh_settings(settings, local, sys.stderr)
                 if local:
-                    snapshot = collect(system, apps, site.get("module_init"), args.resolve, args.spider, args.module_timeout)
+                    snapshot = collect(system, apps, site.get("module_init"), args.resolve, args.spider, args.module_timeout,
+                                       bundled_libs=args.bundled_libs, component_cves=args.component_cves, bundle_timeout=args.bundle_timeout)
                     snapshot["transport"] = "local"
                 else:
                     snapshot = remote(system, site, apps, args)

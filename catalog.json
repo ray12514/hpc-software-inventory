@@ -29,7 +29,7 @@
           "id": "CVE-2026-105043",
           "component": "simulink",
           "before_release": "R2026b",
-          "action": "Upgrade Simulink to R2026b or later. Use trusted models until migration.",
+          "action": "Move Simulink workloads to a separate installation of matching MATLAB and Simulink R2026b or later. Use only trusted models on this affected installation until migration. Review continued access to this older Simulink copy under site policy.",
           "source": "https://nvd.nist.gov/vuln/detail/cve-2026-105043"
         }
       ],
@@ -162,6 +162,11 @@
       "notes": "Release family plus published maintenance release history. Labels and paths are provisional and may omit maintenance build.",
       "maintenance_source": "https://tecplot.com/products/tecplot-360/tecplot-360-ex-features-time/",
       "downloads_source": "https://tecplot.com/downloads/",
+      "ffmpeg_policy": {
+        "source": "https://tecplot.azureedge.net/products/360/current/360-release-notes.html",
+        "affected_sha256": [],
+        "approved_sha256": []
+      },
       "maintenance": {
         "2026 R1": {
           "latest_update": null,

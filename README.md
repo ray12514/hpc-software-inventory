@@ -306,6 +306,8 @@ layout. An absent or unreadable marker leaves component presence unknown. A full
 vulnerability scanner can also examine bundled third-party libraries and installations
 outside the module tree.
 
+For a fleet offering Simulink with MATLAB R2024a, R2025b or R2026a, all three Simulink releases are within the published range. Offer the matching R2026b MATLAB and Simulink products together in a separate installation. An older installation that still offers affected Simulink remains in scope even if a module defaults to R2026b. The CVE names Simulink. Retiring an entire older MATLAB installation is a separate site decision. [CVE-2026-105043](https://nvd.nist.gov/vuln/detail/CVE-2026-105043) · [MathWorks release matching](https://www.mathworks.com/matlabcentral/answers/99276-can-i-install-the-toolboxes-of-one-release-of-matlab-with-another-release) · [Install a new MATLAB release](https://www.mathworks.com/help/install/ug/get-new-matlab-release.html)
+
 To report a site retirement decision, copy `catalog.json` to a private location and
 append a rule under `applications.matlab.advisories`. Specify an `id`, a `source`
 (the advisory or ticket), an `action`, and the exact affected `release`. Narrow the
@@ -317,6 +319,35 @@ specified by the site or vendor. A missing prerequisite produces a verification
 message. The tool only reports actions. Pass the private file with `--catalog`
 when collecting or running `report` on saved snapshots. MathWorks Bug Reports
 can be filtered by product, release and the **Security Issue** type. [MathWorks Bug Reports FAQ](https://www.mathworks.com/support/bug_reports/faq.html)
+
+### Tecplot and MATLAB bundled FFmpeg
+
+Run an explicit file scan when you need to check vendor bundles or a site's FFmpeg replacement. This example selects Tecplot and MATLAB and captures the environment after loading each visible module.
+
+```bash
+python3 inventory.py fleet --systems systems.json --app tecplot --app matlab \
+    --resolve --bundled-libs --out reports/fleet-ffmpeg
+```
+
+For each site and module, compare the reported component's install path, resolved target and SHA-256 with the replacement your site deployed. Two sites can have the same module label and different files. A symlink pointing outside the product tree identifies an external target for review. A recorded FFmpeg dependency can be relevant to either product. The Simulink advisory above addresses model handling separately.
+
+`bundled-libraries.csv` lists native library files and ELF consumers by system, module and physical installation. An optional `version_hint` identifies an FFmpeg helper whose binary contains a recognizable release banner. Check `snapshot.json` for skipped paths and scan limits. Each file scan and optional package scan defaults to 60 seconds per installation. For large releases, increase `--bundle-timeout` and allow enough `--host-timeout` for all selected releases on each system.
+
+On Linux, `NEEDED` names the shared libraries requested by an ELF file. `RPATH` and `RUNPATH` describe embedded search paths. A successful load check records the exported `LD_LIBRARY_PATH` directories in order, including paths the module added. An external directory from this list is a possible lookup location. For a direct dependency in a normal glibc process, an applicable old-style `RPATH` can take precedence over `LD_LIBRARY_PATH`, while `RUNPATH` follows it. A launcher's changes, runtime plugin selection and the loader cache can affect the actual file used. The inventory reads static evidence. [Linux dynamic loader search rules](https://man7.org/linux/man-pages/man8/ld.so.8.html)
+
+Tecplot says its 2026 R1 distribution moved from FFmpeg 4.3.1 to 8.1.1 for security fixes. As of December 7, 2026, the FFmpeg download page lists 9.1 as its latest stable release and 8.1.4 as the latest on its 8.1 branch. These branches have different library ABI versions. Use the specific advisory, platform build and vendor-compatible replacement to judge a deployed file. A release label or shared-library major number alone cannot establish whether that build contains a particular fix. [Tecplot 360 release notes](https://tecplot.azureedge.net/products/360/current/360-release-notes.html) · [FFmpeg releases](https://ffmpeg.org/download.html) · [FFmpeg security fixes](https://ffmpeg.org/security.html)
+
+For a reviewed site finding, set `ffmpeg_policy` under the relevant application in a **private copy** of `catalog.json`. Set `source` to your advisory or approval ticket, `affected_sha256` to an array of exact affected file digests, and `approved_sha256` to an array of exact approved file digests. Use the SHA-256 of the installed component bytes, which differs from an installer or archive checksum. Pass the private catalog with `--catalog`. An unmatched digest needs identification against that policy. Each approval covers the matching file and reviewed finding.
+
+### Other packaged-component CVEs
+
+Use `--component-cves` to add a read-only package vulnerability check for both products. This option includes the bundled library inventory. On each collecting host, provide the site's Grype executable on `PATH` and a current, pre-provisioned Grype database. For a nondefault database location, export `GRYPE_DB_CACHE_DIR` in the remote login environment. The scanner runs locally against each observed installation root, with database updates, application update checks and external lookups disabled. A gateway-only database cannot serve the other hosts automatically. [Grype directory scan](https://oss.anchore.com/docs/reference/grype/cli/) · [Database configuration](https://oss.anchore.com/docs/reference/grype/configuration/)
+
+```bash
+python3 inventory.py fleet --systems systems.json --resolve --component-cves --out reports/fleet-security
+```
+
+Open **Security actions** in `report.md` for totals and **Packaged-component advisory candidates** for the module, root, identified package count, scanner version and database build date. Candidate details give the package version, advisory ID, severity, fixes and package evidence locations when supplied. A candidate needs review against the vendor build, backports and affected functionality. Zero identified packages, zero matches among identified packages, scanner failures and incomplete scans have separate results. Embedded code and proprietary components without identifiable metadata can remain uncovered. The Markdown shows up to 20 matches per root and `snapshot.json` retains up to 250, with omission counts. Each temporary output file is limited to 32 MiB. A failed or oversized scan leaves coverage open.
 
 ### Release vs. maintenance updates
 
