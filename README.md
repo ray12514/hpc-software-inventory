@@ -1,8 +1,8 @@
 # HPC software inventory
 
 **A targeted, read-only application inventory across HPC login systems.**
-Python 3.9+, Bash, and OpenSSH; no pip packages, scheduler jobs, admin rights,
-or remote software installation. The tool is standalone and designed for authorized HPC software inventory and maintenance review.
+The collector runs on Python 3.6 or newer and uses Bash for module commands.
+Fleet collection uses the gateway's OpenSSH client to stream the collector to each remote host.
 
 ## Quick start: pull and run on an HPC system
 
@@ -24,7 +24,7 @@ git clone https://github.com/ray12514/hpc-software-inventory.git
 cd hpc-software-inventory
 ```
 
-Confirm that Python 3.9 or newer is available and that your usual site
+Confirm that Python 3.6 or newer is available and that your usual site
 module environment is initialized. Replace `cluster-a` with the system ID
 you are testing (for example, `cluster-b`, `cluster-c`, `cluster-d`, or `cluster-e`).
 
@@ -120,7 +120,9 @@ python3 inventory.py fleet --systems systems.json --resolve \
 
 `fleet` and `collect` accept the same options. By default they read `systems.json` beside the script. Supply `--systems /path/to/systems.json` to choose another file. Repeat `--system` to select several IDs, or omit it to visit all configured systems in order.
 
-Both `check-config` and `fleet` show the chosen route on your terminal. For SSH entries, they show the configured destination and the hostname, user and port obtained from the local OpenSSH configuration when available. DNS lookup, host-key verification and authentication take place during the actual connection. Remote hosts need Python 3.9+ and Bash. Each host reports completion before the fleet advances.
+Both `check-config` and `fleet` show the chosen route on your terminal. For SSH entries, they show the configured destination and the hostname, user and port obtained from the gateway's OpenSSH configuration when available. The actual connection tests DNS, host keys and authentication. Each host reports completion before the fleet advances.
+
+Keep your existing `defaults.username` and host entries. For SSH targets, omit `python` to let the collector check the remote command's `PATH`. For example, if `python3` is 3.6 and `python3.11` is available, it chooses 3.11. A host with only Python 3.6 can also run the collector. The fleet run prints the selected interpreter and version. To pin one, set `"python": "/opt/python/bin/python3.11"` in that host's entry. Even `"python": "python3"` is an explicit choice. Local collection uses the interpreter you used to start `inventory.py`.
 
 The default `"transport": "auto"` collects locally when the destination identifies this machine and account on a direct, standard-port connection. A cluster-wide alias can point at a login pool. When running on a member of that pool, you can explicitly set its entry to `{"transport": "local"}` in this gateway's configuration. A local entry always inventories the machine running the command. To exercise SSH even on the same machine, set `"transport": "ssh"` alongside `host`.
 
@@ -148,16 +150,15 @@ Look at **Collection** and the module discovery details. A failed command leaves
 ### If collection waits at “Collecting”
 
 1. **Check which machine is being inspected.** Run `check-config` above from the same checkout and gateway. If the file or ID cannot be found, correct the file path or use a key listed under `systems`. To inspect your current login session directly, run `python3 inventory.py local --system cluster-a --out reports/local-check`. Here `cluster-a` labels the report.
-2. **Test SSH and Python from the gateway.** In this example, substitute the destination and interpreter printed by `check-config`. It exercises the same noninteractive SSH options, a remote command without a terminal, and Python reading from standard input.
+2. **See why a manual login works but a fleet run fails.** The fleet run opens a remote command session with no remote terminal. By default SSH uses batch mode, which skips password and MFA prompts. From your gateway terminal, select one remote system and add `--interactive` if your normal login asks for a password, key passphrase or MFA. Add `--ssh-debug` to see more SSH diagnostics on the terminal.
 
    ```bash
-   printf '%s\n' 'import sys' 'print(sys.version)' | \
-     ssh -T -o ConnectTimeout=15 -o StrictHostKeyChecking=yes -o BatchMode=yes \
-     your-login@your-cluster-a-alias 'python3 -'
+   python3 inventory.py fleet --systems systems.json --system cluster-b \
+     --interactive --ssh-debug --out reports/cluster-b-ssh-test
    ```
 
-   A name-resolution or connection error points to the alias, route or jump-host setup on the gateway. For a host-key error, verify the fingerprint through the site's approved process. If the site requires a password or MFA prompt, retry from your interactive gateway session with `BatchMode=no` in the test and `--interactive` on `fleet`. A site requiring a remote terminal can use the local collection workflow in section 3.
-3. **Use the last stage to narrow the wait.** A timeout before the remote Python start message can include SSH connection, authentication, shell startup or interpreter startup. If Python is missing or too old, set the host's `python` field to an available interpreter, such as `"/opt/python/bin/python3"`. A timeout after the Python start message means collection began. If module discovery reports an unavailable module command, set `"module_init": "/path/to/site/modules-init.sh"` to the remote Bash initialization file. If a module operation runs slowly, try one ID with the default options before adding `--resolve` or `--spider`. The whole SSH session defaults to 300 seconds (`--host-timeout`), each module operation to 30 seconds (`--module-timeout`).
+   Read the SSH exit code and client diagnostic lines on the terminal. The tool filters verbose SSH output and keeps it out of the inventory reports. `Permission denied` indicates an authentication failure. If you see `Authenticated to` followed by an error requesting a remote command, SSH accepted the login and the failure occurred later. For a host-key error, verify the fingerprint through the site's approved process. If the site requires a remote terminal for command execution, use local collection in section 3.
+3. **Use the last stage to narrow the wait.** A timeout before the remote Python start message can include SSH connection, authentication, shell startup or interpreter startup. If Python is visible only after your login profile runs, try `--login-shell` or set the host's `python` field to its absolute path. A timeout after the Python start message means collection began. If module discovery reports an unavailable module command, set `"module_init": "/path/to/site/modules-init.sh"` to the remote Bash initialization file. If a module operation runs slowly, try one ID with the default options before adding `--resolve` or `--spider`. The whole SSH session defaults to 300 seconds (`--host-timeout`), each module operation to 30 seconds (`--module-timeout`).
 
 For troubleshooting, share the last stage and completion status. Redact actual usernames, hostnames and private paths from any output you share.
 
@@ -411,7 +412,7 @@ persist full modulefile output, license-server settings, or environment dumps.
 ## Validation
 
 ```bash
-python3.9 -m unittest discover -s tests -v
+python3 -m unittest discover -s tests -v
 ```
 
 Tests use controlled Lmod/Tcl-like output, temporary modulefiles and executable

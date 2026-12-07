@@ -64,7 +64,8 @@ class SimulinkEvidenceTest(unittest.TestCase):
         self.assertEqual(self.state(self.root), "unknown")
         self.marker.unlink()
         self.write_library(self.marker)
-        external_metadata = self.metadata.rename(self.base / "outside.xml")
+        external_metadata = self.base / "outside.xml"
+        self.metadata.rename(external_metadata)
         self.metadata.symlink_to(external_metadata)
         self.assertEqual(self.state(self.root), "unknown")
 

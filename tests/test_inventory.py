@@ -347,7 +347,7 @@ EOF
         for host, user, expected in [("fixture-host", "myuser", "myuser@fixture-host"), ("siteuser@fixture-host", "myuser", "siteuser@fixture-host")]:
             with patch.object(inv, "stream_ssh", return_value=(1, [], b"", "")) as run:
                 inv.remote("a", {"host": host, "username": user}, self.apps, args)
-                self.assertEqual(run.call_args.args[0][-2], expected)
+                self.assertEqual(run.call_args[0][0][-2], expected)
 
     def test_terminal_report_paths_and_updates(self):
         snap = self.collect(resolve=True)

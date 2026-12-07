@@ -3,6 +3,7 @@ import io
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -99,6 +100,61 @@ module() {{
         self.assertEqual(result["status"], "ssh_authentication_failed")
         self.assertIn("--interactive", self.feedback.getvalue())
         self.assertNotIn("secret-fixture-token", self.feedback.getvalue() + json.dumps(result))
+
+    def test_connection_error_shows_exact_reason_and_exit_only_in_terminal(self):
+        reason = "ssh: connect to host login.cluster.test port 2222: Connection refused"
+        result = self.remote(f"import sys\nprint({reason!r}, file=sys.stderr)\nsys.exit(255)\n")
+        self.assertIn(reason, self.feedback.getvalue())
+        self.assertIn("exit 255", self.feedback.getvalue())
+        self.assertNotIn("login.cluster.test", json.dumps(result))
+
+    def test_debug_displays_selected_openssh_lines_and_omits_private_output(self):
+        self.args = inventory.parser().parse_args(["fleet", "--out", "unused", "--ssh-debug"])
+        details = [
+            "debug1: Connecting to Login.Centre.test [192.0.2.5] port 2222.",
+            "debug1: Authentications that can continue: publickey,keyboard-interactive",
+            "/private-user-path/config: line 9: Bad configuration option: IdentityFil",
+            "mux_client_request_session: session request failed: Session open refused by peer",
+            "exec request failed on channel 0",
+            'Authenticated to Login.Centre.test ([192.0.2.5]:2222) using "publickey".',
+            "debug1: Sending command: TOKEN=private-key-material",
+            "debug1: Executing proxy command: proxy --password private-key-material",
+            "remote banner with private-key-material",
+            "debug1: Connection established.\x1b[2Jprivate-key-material",
+        ]
+        script = (
+            "import sys\n"
+            "assert 'LogLevel=DEBUG1' in sys.argv\n"
+            f"for line in {details!r}: print(line, file=sys.stderr)\n"
+            "sys.exit(255)\n"
+        )
+        result = self.remote(script)
+        shown = self.feedback.getvalue()
+        for line in details[:2] + details[3:6]:
+            self.assertIn(line, shown)
+        self.assertIn("line 9: Bad configuration option: IdentityFil", shown)
+        for value in ("private-key-material", "/private-user-path", "\x1b"):
+            self.assertNotIn(value, shown)
+        self.assertNotIn("Centre.test", json.dumps(result))
+
+    def test_debug_keeps_native_interactive_stderr_and_removes_log_fifo(self):
+        self.args = inventory.parser().parse_args(["fleet", "--out", "unused", "--interactive", "--ssh-debug"])
+        recorded = self.root / "channel"
+        script = (
+            "import os, stat, sys\n"
+            "from pathlib import Path\n"
+            "assert 'BatchMode=no' in sys.argv and 'LogLevel=DEBUG1' in sys.argv\n"
+            "path = Path(sys.argv[sys.argv.index('-E') + 1])\n"
+            "assert stat.S_ISFIFO(path.stat().st_mode)\n"
+            "with path.open('w') as stream: print('debug1: Next authentication method: keyboard-interactive', file=stream)\n"
+            f"Path({str(recorded)!r}).write_text(str(path))\n"
+            "sys.exit(255)\n"
+        )
+        with patch.object(inventory.subprocess, "Popen", wraps=subprocess.Popen) as launch:
+            self.remote(script)
+        self.assertIsNone(launch.call_args[1]["stderr"])
+        self.assertIn("Next authentication method: keyboard-interactive", self.feedback.getvalue())
+        self.assertFalse(Path(recorded.read_text()).exists())
 
     def test_startup_timeout_and_missing_remote_python_are_separate(self):
         self.args.host_timeout = 0.5

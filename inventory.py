@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Targeted, read-only HPC application module inventory (Python 3.9+)."""
+"""Targeted, read-only HPC application module inventory (Python 3.6+)."""
 import argparse
+import contextlib
 import csv
 import datetime as dt
 import hashlib
@@ -16,6 +17,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import textwrap
 import time
 import xml.etree.ElementTree as ET
@@ -23,6 +25,7 @@ import xml.etree.ElementTree as ET
 SCHEMA = 1
 FRAME = "HPC_SOFTWARE_INVENTORY_JSON:"
 STAGE = "HPC_SOFTWARE_INVENTORY_STAGE:"
+PYTHON_INFO = "HPC_SOFTWARE_INVENTORY_PYTHON:"
 PROBE_STAGES = {"started": "Remote Python started", "avail": "Listing available modules",
                 "spider": "Checking the module hierarchy", "show": "Reading module definition",
                 "load": "Checking module load"}
@@ -83,7 +86,7 @@ def module_call(args, init, timeout, script=None, root_vars=()):
         run = subprocess.run(
             ["bash", "-c", BOOTSTRAP + (script or '\nmodule "$@"'), "inventory", *args],
             env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            text=True, errors="replace", timeout=timeout,
+            universal_newlines=True, errors="replace", timeout=timeout,
         )
     except subprocess.TimeoutExpired:
         return "timeout", ""
@@ -277,13 +280,13 @@ def simulink_component_state(root, metadata_file):
 
     try:
         root = Path(root).resolve(strict=True)
-        if not Path(metadata_file).is_relative_to(root):
+        if root not in Path(metadata_file).parents:
             return "unknown"
         marker = (root / "toolbox/simulink/blocks/library/simulink.slx").resolve(strict=True)
-        if not marker.is_relative_to(root) or not marker.is_file() or marker.stat().st_size > MAX_FILE:
+        if root not in marker.parents or not marker.is_file() or marker.stat().st_size > MAX_FILE:
             return "unknown"
         # Inspect the SLX directory only. Do not extract files or load the model.
-        with zipfile.ZipFile(marker) as archive:
+        with zipfile.ZipFile(str(marker)) as archive:
             if all(archive.getinfo(name).file_size > 0
                    for name in ("[Content_Types].xml", "simulink/blockdiagram.xml")):
                 return "present"
@@ -623,7 +626,8 @@ def local_destination(host):
     # resolver call so stalled NSS cannot delay the rest of the fleet.
     try:
         lookup = subprocess.run([sys.executable, "-I", "-c", "import socket; print(socket.getfqdn())"],
-                                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=2)
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                universal_newlines=True, timeout=2)
     except (OSError, subprocess.TimeoutExpired):
         return False
     return lookup.returncode == 0 and name == lookup.stdout.strip().lower().rstrip(".")
@@ -636,7 +640,7 @@ def fleet_route(system, site):
     destination, _ = ssh_settings(system, site)
     try:
         run = subprocess.run(["ssh", "-G", destination], stdin=subprocess.DEVNULL,
-                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, universal_newlines=True,
                              errors="replace", timeout=3)
     except (OSError, subprocess.TimeoutExpired):
         run = None
@@ -723,8 +727,8 @@ SSH_HINTS = {
     "ssh_host_key_failed": "SSH host-key verification failed. Verify the fingerprint through your site's trusted procedure.",
     "ssh_dns_failed": "SSH could not resolve a hostname. Check the displayed destination and any configured jump host.",
     "ssh_connection_failed": "The SSH connection failed. Check the displayed destination, port, network and any required gateway.",
-    "remote_python_unavailable": "Check the configured remote Python 3.9+ executable in systems.json and Bash if using --login-shell.",
-    "remote_python_unsupported": "Set python in systems.json to Python 3.9 or newer.",
+    "remote_python_unavailable": "Set python in systems.json to a working Python 3.6+ executable, or use --login-shell if the site adds Python to PATH during login.",
+    "remote_python_unsupported": "The remote Python version is too old. Set python in systems.json to a Python 3.6+ executable, or omit it to search PATH automatically.",
     "remote_probe_failed": "Remote Python started but the collector exited. Check the site Python and module setup.",
     "ssh_or_remote_command_failed": "Check SSH access and remote-command support using the configured Python on this host.",
     "invalid_remote_response": "The remote command returned an invalid inventory response. Check remote shell startup and Python.",
@@ -737,12 +741,85 @@ SSH_HINTS = {
 }
 
 
+# Only these bounded OpenSSH fields are suitable for terminal diagnostics.
+# Exclude raw commands, environment, free-form server banners and key material.
+SSH_NODE = r"[A-Za-z0-9_.:%\[\]-]{1,253}"
+SSH_AUTH = r"(?:publickey|password|keyboard-interactive|gssapi-with-mic|gssapi-keyex|hostbased|none)"
+SSH_METHODS = SSH_AUTH + "(?:," + SSH_AUTH + ")*"
+SSH_REASON = (r"(?:Connection refused|Connection timed out|Operation timed out|No route to host|"
+              r"Network is unreachable|Connection reset by peer|Permission denied|Broken pipe|"
+              r"No such file or directory|Connection closed by remote host)")
+SSH_ERROR_LINES = (
+    r"(?:ssh: )?connect to host " + SSH_NODE + r" port \d{1,5}: " + SSH_REASON,
+    r"(?:ssh: )?Could not resolve hostname " + SSH_NODE + r": (?:Name or service not known|"
+    r"Temporary failure in name resolution|nodename nor servname provided, or not known|Unknown host|"
+    r"No address associated with hostname)",
+    r"(?:[A-Za-z0-9_.-]{1,64}@" + SSH_NODE + r": )?Permission denied \(" + SSH_METHODS + r"\)\.?",
+    r"Host key verification failed\.?",
+    r"(?:kex_exchange_identification|ssh_exchange_identification|client_loop: send disconnect): "
+    r"(?:read: |write: )?" + SSH_REASON,
+    r"Connection (?:closed|reset) by " + SSH_NODE + r" port \d{1,5}",
+    r"(?:(?:PTY allocation|exec|shell|subsystem) request failed on channel \d{1,4}|"
+    r"channel \d{1,4}: open failed: (?:administratively prohibited: open failed|connect failed: " + SSH_REASON + "))",
+    r"mux_client_(?:read_packet|request_session): (?:read header failed: Broken pipe|"
+    r"session request failed: Session open refused by peer|master session id request failed)",
+)
+SSH_DEBUG_LINES = (
+    r"debug1: Connecting to " + SSH_NODE + r"(?: \[[0-9A-Fa-f:.%]+\])? port \d{1,5}\.?",
+    r"debug1: (?:Connection established\.|Entering interactive session\.|No more authentication methods to try\.|"
+    r"Exit status \d{1,3})",
+    r"debug1: Authentications that can continue: " + SSH_METHODS,
+    r"debug1: Next authentication method: " + SSH_AUTH,
+    r'(?:debug1: )?Authenticated to ' + SSH_NODE + r' \((?:\[[0-9A-Fa-f:.]+\]:\d{1,5}|via proxy)\) using "'
+    + SSH_AUTH + r'"\.',
+)
+
+
+def print_ssh_diagnostics(code, diagnostics, debug):
+    if code == 0 and not debug:
+        return
+    lines = []
+    for raw in diagnostics.split(b"\n"):
+        try:
+            line = raw.rstrip(b"\r").decode("ascii")
+        except UnicodeDecodeError:
+            continue
+        if not line or len(line) > 512 or not line.isprintable():
+            continue
+        if not any(re.fullmatch(pattern, line, re.I) for pattern in SSH_ERROR_LINES):
+            if not debug:
+                continue
+            # Config filenames and control socket paths can contain private values.
+            config = re.fullmatch(r"[^:]{1,256}: (line \d{1,6}: Bad configuration option: [A-Za-z][A-Za-z0-9-]{0,31})", line, re.I)
+            mux = re.fullmatch(r"Control socket connect\([^)]{1,256}\): (" + SSH_REASON + ")", line, re.I)
+            if config:
+                line = config.group(1)
+            elif mux:
+                line = "Control socket connect: " + mux.group(1)
+            elif not any(re.fullmatch(pattern, line, re.I) for pattern in SSH_DEBUG_LINES):
+                continue
+        if line not in lines:
+            lines.append(line)
+    ending = "host deadline reached" if code is None else "exit " + str(code)
+    if debug:
+        print("  SSH debug (" + ending + ", filtered client diagnostics)", file=sys.stderr)
+        for line in lines[-12:]:
+            print("    " + line, file=sys.stderr)
+        if not lines:
+            print("    No recognized SSH diagnostic in the last 16 KiB.", file=sys.stderr)
+    elif lines:
+        print("  SSH (" + ending + ")  " + lines[-1], file=sys.stderr)
+    else:
+        print("  SSH (" + ending + "). Use --ssh-debug for filtered client diagnostics.", file=sys.stderr)
+
+
 def ssh_failure_status(code, diagnostics, stage):
     if code is None:
         return "remote_collection_timeout" if stage else "ssh_startup_timeout"
-    if code == 86 and stage == "started":
+    if code == 86 and stage in ("", "started"):
         return "remote_python_unsupported"
     if code == 255:
+        diagnostics = diagnostics.lower()
         for status, fragments in (
             ("ssh_host_key_failed", (b"host key verification failed", b"remote host identification has changed")),
             ("ssh_authentication_failed", (b"permission denied (", b"permission denied, please try again",
@@ -759,7 +836,21 @@ def ssh_failure_status(code, diagnostics, stage):
     return "remote_probe_failed" if stage and code != 255 else "ssh_or_remote_command_failed"
 
 
-def stream_ssh(ssh, interactive, timeout, module_names):
+@contextlib.contextmanager
+def interactive_debug_channel(enabled):
+    if not enabled:
+        yield None, None
+        return
+    # OpenSSH -E writes its own log into the FIFO. Native MFA instructions
+    # and external authentication helpers retain the terminal on stderr.
+    with tempfile.TemporaryDirectory(prefix="inventory-ssh-") as directory:
+        path = os.path.join(directory, "client-log")
+        os.mkfifo(path, 0o600)
+        with os.fdopen(os.open(path, os.O_RDWR | os.O_NONBLOCK), "rb", buffering=0) as stream:
+            yield path, stream
+
+
+def stream_ssh(ssh, interactive, timeout, module_names, log_pipe=None):
     """Read live protocol lines and return frames, without relaying arbitrary remote output."""
     frames = []
     stage = ""
@@ -769,7 +860,12 @@ def stream_ssh(ssh, interactive, timeout, module_names):
 
     def accept_line(raw):
         nonlocal stage
-        if raw.startswith(FRAME.encode()):
+        if stage == "started" and len(raw) <= 320 and raw.startswith(PYTHON_INFO.encode()):
+            version, _, path = raw[len(PYTHON_INFO):].decode("ascii", "replace").partition("\t")
+            if re.fullmatch(r"3\.\d{1,3}\.\d{1,3}", version):
+                location = " at " + path if re.fullmatch(r"/[A-Za-z0-9_./+@ -]{1,250}", path) else ""
+                print("  Using Python " + version + location, file=sys.stderr, flush=True)
+        elif raw.startswith(FRAME.encode()):
             if len(frames) < 2:
                 frames.append(bytes(raw[len(FRAME):]))
         elif len(raw) <= 256 and raw.startswith(STAGE.encode()):
@@ -790,11 +886,19 @@ def stream_ssh(ssh, interactive, timeout, module_names):
         streams.register(process.stdout, selectors.EVENT_READ)
         if process.stderr is not None:
             streams.register(process.stderr, selectors.EVENT_READ)
+        if log_pipe is not None:
+            streams.register(log_pipe, selectors.EVENT_READ)
         try:
             while streams.get_map():
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     return None, frames, diagnostics, stage
+                # The controller holds the FIFO open. Drain the last messages
+                # after SSH closes stdout, then stop once the process has exited.
+                if log_pipe is not None and list(streams.get_map()) == [log_pipe.fileno()]:
+                    if process.poll() is not None and not streams.select(0):
+                        break
+                    remaining = min(remaining, 0.1)
                 for key, _ in streams.select(remaining):
                     chunk = os.read(key.fd, 65536)
                     if not chunk:
@@ -802,8 +906,8 @@ def stream_ssh(ssh, interactive, timeout, module_names):
                         if key.fileobj is process.stdout and pending:
                             accept_line(pending.rstrip(b"\r"))
                         continue
-                    if key.fileobj is process.stderr:
-                        diagnostics = (diagnostics + chunk.lower())[-16384:]
+                    if key.fileobj is not process.stdout:
+                        diagnostics = (diagnostics + chunk)[-16384:]
                         continue
                     # Continue the search at the boundary of the previous partial line.
                     start = len(pending)
@@ -822,24 +926,54 @@ def stream_ssh(ssh, interactive, timeout, module_names):
                 process.kill()
 
 
+def remote_probe_command(config, configured_python=None, login_shell=False):
+    """Select a Python on the target without consuming the probe script on stdin."""
+    candidates = [configured_python] if configured_python else (
+        ["python3"] + ["python3." + str(minor) for minor in range(15, 5, -1)] + ["python"]
+    )
+    # OpenSSH hands this command to the user's login shell. Keep the quoted
+    # POSIX program on one line so csh/tcsh can pass it intact to sh or bash.
+    launcher = (
+        'config=$1; shift; best=5; failure=127; selected=; '
+        'for candidate do '
+        'command -v "$candidate" >/dev/null 2>&1 || continue; '
+        'minor=$("$candidate" -E -S -c '
+        "'import sys; print(sys.version_info[1] if sys.version_info[0] == 3 else 0)' "
+        '</dev/null 2>/dev/null) || continue; '
+        'case "$minor" in [0-9]|[0-9][0-9]) ;; *) continue ;; esac; '
+        'failure=86; '
+        'if [ "$minor" -gt "$best" ]; then best=$minor; selected=$candidate; fi; '
+        'done; '
+        '[ -n "$selected" ] || exit "$failure"; exec "$selected" - _probe "$config"'
+    )
+    shell = ["bash", "-lc"] if login_shell else ["/bin/sh", "-c"]
+    arguments = shell + [launcher, "inventory", json.dumps(config, separators=(",", ":"))] + candidates
+    return " ".join(shlex.quote(argument) for argument in arguments)
+
+
 def remote(system, site, applications, args):
     host, python = ssh_settings(system, site)
     config = {"system": system, "applications": applications, "module_init": site.get("module_init", ""),
               "resolve": args.resolve, "spider": args.spider, "timeout": args.module_timeout}
-    command = shlex.quote(python) + " - _probe " + shlex.quote(json.dumps(config, separators=(",", ":")))
-    if getattr(args, "login_shell", False):
-        command = "bash -lc " + shlex.quote("exec " + command)
+    command = remote_probe_command(config, python if "python" in site else None, getattr(args, "login_shell", False))
     ssh = ["ssh", "-T", "-o", "ConnectTimeout=15", "-o", "StrictHostKeyChecking=yes"]
     ssh += ["-o", "BatchMode=no" if args.interactive else "BatchMode=yes"]
+    debug = getattr(args, "ssh_debug", False)
+    if debug:
+        ssh += ["-o", "LogLevel=DEBUG1"]
     ssh += [host, command]
 
     print("  Waiting for SSH login and remote Python startup", file=sys.stderr, flush=True)
     module_names = {name.casefold() for app in applications.values() for name in app["module_names"]}
     try:
-        code, frames, diagnostics, stage = stream_ssh(ssh, args.interactive, args.host_timeout, module_names)
+        with interactive_debug_channel(debug and args.interactive) as (log_path, log_pipe):
+            if log_path is not None:
+                ssh[1:1] = ["-E", log_path]
+            code, frames, diagnostics, stage = stream_ssh(ssh, args.interactive, args.host_timeout, module_names, log_pipe)
     except OSError:
         status = "ssh_unavailable"
     else:
+        print_ssh_diagnostics(code, diagnostics, debug)
         if code != 0:
             status = ssh_failure_status(code, diagnostics, stage)
         else:
@@ -1458,7 +1592,8 @@ def validate_advisory(rule, scheme):
 
 def parser():
     p = argparse.ArgumentParser(description=__doc__)
-    sub = p.add_subparsers(dest="command", required=True)
+    sub = p.add_subparsers(dest="command")
+    sub.required = True
     for name in ("local", "collect", "fleet", "report", "terminal"):
         q = sub.add_parser(name)
         q.add_argument("--catalog", default=str(HERE / "catalog.json"))
@@ -1480,6 +1615,8 @@ def parser():
             q.add_argument("--systems", default=str(HERE / "systems.json"), help="private JSON file with explicit SSH aliases; default systems.json next to the tool")
             q.add_argument("--system", action="append", help="select configured system ID; repeat as needed")
             q.add_argument("--interactive", action="store_true", help="allow normal SSH authentication prompts")
+            q.add_argument("--ssh-debug", action="store_true",
+                           help="print bounded, filtered OpenSSH connection diagnostics to stderr")
             q.add_argument("--login-shell", action="store_true", help="start the remote probe in a noninteractive Bash login shell for site PATH and module setup")
             q.add_argument("--host-timeout", type=int, default=300)
         else:
@@ -1502,7 +1639,9 @@ def main():
             print("\n" + STAGE + stage + suffix, flush=True)
 
         progress("started")
-        if sys.version_info < (3, 9):
+        executable = sys.executable if re.fullmatch(r"/[A-Za-z0-9_./+@ -]{1,250}", sys.executable or "") else ""
+        print(PYTHON_INFO + ".".join(str(n) for n in sys.version_info[:3]) + "\t" + executable, flush=True)
+        if sys.version_info < (3, 6):
             return 86
         result = collect(**json.loads(sys.argv[2]), progress=progress)
         print("\n" + FRAME + json.dumps(result, separators=(",", ":")), flush=True)
@@ -1513,7 +1652,8 @@ def main():
             print(f"Systems file: {Path(args.systems).resolve()}")
             for system, site in fleet_targets(args.systems, args.system):
                 local, route = fleet_route(system, site)
-                print(f"{system}  {route}  Python: {sys.executable if local else site.get('python', 'python3')}")
+                python = sys.executable if local else site.get("python", "auto (selected on the remote host)")
+                print(f"{system}  {route}  Python: {python}")
             return 0
         if args.command == "diff":
             changes = diff(load_snapshots([args.before]), load_snapshots([args.after]))

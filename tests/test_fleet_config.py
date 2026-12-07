@@ -48,6 +48,12 @@ class FleetConfigTest(unittest.TestCase):
         self.assertNotIn("gateway-a", stdout)
         self.assertFalse((self.root / "out").exists())
 
+    def test_offline_check_describes_automatic_remote_python(self):
+        self.config.write_text(json.dumps({"systems": {"b": {"host": "gateway-b"}}}))
+        status, stdout, _ = self.cli("check-config", "--system", "b")
+        self.assertEqual(status, 0)
+        self.assertIn("Python: auto (selected on the remote host)", stdout)
+
     def test_config_errors_name_the_file_or_setting(self):
         for content, message in [
                 ('{"systems":}', "line 1"),
