@@ -225,7 +225,13 @@ def release_key(value, scheme):
         return None
     if scheme == "matlab":
         m = re.search(r"(?<![0-9])R?(20\d{2})([ab])(?![a-z])", value, re.I)
-        return (int(m[1]), "ab".index(m[2].lower())) if m else None
+        if m:
+            return int(m[1]), "ab".index(m[2].lower())
+        # MathWorks adopted year.half numbering with 23.2 (R2023b).
+        m = re.fullmatch(r"(\d{2})\.([12])(?:\.\d+)*", value)
+        if m and (int(m[1]), int(m[2])) >= (23, 2):
+            return 2000 + int(m[1]), int(m[2]) - 1
+        return None
     if scheme == "tecplot":
         m = re.search(r"(?<![0-9])(20\d{2})[ _.-]*R[ _.-]*(\d+)", value, re.I)
         return (int(m[1]), int(m[2])) if m else None
@@ -237,6 +243,27 @@ def release_key(value, scheme):
                 parts.pop()
             return tuple(parts)
     return None
+
+
+def simulink_component_state(root, metadata_file):
+    """Look for the standard block library in the installation that supplied the release."""
+    import zipfile
+
+    try:
+        root = Path(root).resolve(strict=True)
+        if not Path(metadata_file).is_relative_to(root):
+            return "unknown"
+        marker = (root / "toolbox/simulink/blocks/library/simulink.slx").resolve(strict=True)
+        if not marker.is_relative_to(root) or not marker.is_file() or marker.stat().st_size > MAX_FILE:
+            return "unknown"
+        # Inspect the SLX directory only. Do not extract files or load the model.
+        with zipfile.ZipFile(marker) as archive:
+            if all(archive.getinfo(name).file_size > 0
+                   for name in ("[Content_Types].xml", "simulink/blockdiagram.xml")):
+                return "present"
+    except (OSError, RuntimeError, ValueError, KeyError, zipfile.BadZipFile):
+        pass
+    return "unknown"
 
 
 def matlab_metadata_candidates(roots):
@@ -259,6 +286,9 @@ def matlab_metadata_candidates(roots):
             if release:
                 candidates.append({"release": release, "version": data.get("version"),
                                    "description": (data.get("description") or "")[:200],
+                                   "general_release": data.get("description") in ("", "General Release")
+                                   and bool(re.fullmatch(r"\d+(?:\.\d+){3}", data.get("version", ""))),
+                                   "components": {"simulink": simulink_component_state(root, canonical)},
                                    "file": file_info(path)})
         except (OSError, ET.ParseError):
             continue
@@ -266,7 +296,7 @@ def matlab_metadata_candidates(roots):
 
 
 def collect(system, applications, module_init="", resolve=False, spider=False, timeout=30):
-    result = {"schema": SCHEMA, "system": system, "collected_at": now(), "status": "ok",
+    result = {"schema": SCHEMA, "system": system, "platform": sys.platform, "collected_at": now(), "status": "ok",
               "scope": "current module environment", "resolution_enabled": resolve, "applications": {}}
     status, output = module_call(["-t", "avail"], module_init, timeout)
     result["status"] = status
@@ -347,6 +377,13 @@ def release_observation(record, app):
     observed = actual or label
     candidates = record.get("product_metadata_candidates", [])
     metadata_keys = {release_key(m.get("release"), scheme) for m in candidates if m.get("release")}
+    if scheme == "matlab" and metadata:
+        # Numeric product builds also identify the release from R2023b onward.
+        metadata_keys.add(metadata)
+        for candidate in candidates or [record["product_metadata"]]:
+            build_release = release_key(candidate.get("version"), scheme)
+            if build_release:
+                metadata_keys.add(build_release)
     mismatch = bool(label and actual and label != actual) or len(hints) > 1 or bool(metadata and path_hint and metadata != path_hint) or len(metadata_keys) > 1
     return observed, source, mismatch
 
@@ -390,6 +427,13 @@ def format_release(key, scheme):
     return ".".join(map(str, key))
 
 
+def metadata_update(metadata, scheme):
+    # Older snapshots combined an absent XML description and an explicitly empty one.
+    if scheme == "matlab" and metadata.get("general_release") is True:
+        return 0
+    return maintenance_number(metadata.get("description"), scheme)
+
+
 def maintenance_assessment(record, app, release_status):
     scheme = app.get("version_scheme", "numeric")
     key, source, _ = release_observation(record, app)
@@ -399,10 +443,10 @@ def maintenance_assessment(record, app, release_status):
     target = catalog_entry.get("latest_update")
     target_build = catalog_entry.get("latest_build")
     metadata = record.get("product_metadata", {})
-    observed = maintenance_number(metadata.get("description"), scheme)
+    observed = metadata_update(metadata, scheme)
     evidence = "product_metadata" if observed is not None else "unknown"
     candidates = record.get("product_metadata_candidates", []) or ([metadata] if metadata else [])
-    metadata_values = {maintenance_number(m.get("description"), scheme) for m in candidates}
+    metadata_values = {metadata_update(m, scheme) for m in candidates}
     metadata_builds = {m.get("version") for m in candidates if m.get("version")}
     hints = set()
     label = record.get("module_version", "")
@@ -446,6 +490,75 @@ def maintenance_assessment(record, app, release_status):
             "update_evidence": evidence, "latest_update_for_release": target,
             "maintenance_status": status, "maintenance_reviewed": catalog_entry.get("reviewed"),
             "maintenance_source": catalog_entry.get("source") or app.get("maintenance_source")}
+
+
+def security_assessment(record, app, release_status, maintenance, platform):
+    """Evaluate only the reviewed rules against evidence saved on the target system."""
+    rules = app.get("advisories", [])
+    if not rules:
+        return {"security_status": "no_rules", "security_findings": []}
+
+    metadata = record.get("product_metadata", {})
+    candidates = record.get("product_metadata_candidates") or ([metadata] if metadata else [])
+    root = None
+    if len(candidates) == 1 and candidates[0] == metadata:
+        file = metadata.get("file", {})
+        xml = Path(file.get("realpath") or "")
+        # Bind a finding to the observed installation, including on offline reassessment.
+        if (not file.get("unreadable") and xml.is_absolute() and xml.name == "VersionInfo.xml"
+                and xml.parent != Path(xml.anchor) and
+                any(r.get("realpath") == str(xml.parent) and not r.get("unreadable")
+                    for r in record.get("install_roots", []))):
+            root = xml.parent
+    release_label = metadata.get("release") or ""
+    release = release_key(release_label, "matlab") if re.fullmatch(r"R20\d\d[ab]", release_label, re.I) else None
+    build = metadata.get("version") or ""
+    if not re.fullmatch(r"\d+(?:\.\d+){3}", build):
+        build = None
+    update = maintenance["installed_update"] if maintenance["update_evidence"] == "product_metadata" else None
+    uncertain = (not root or not release or release_status in
+                 ("not_visible", "inspection_incomplete", "version_evidence_conflict") or
+                 maintenance["maintenance_status"] == "update_evidence_conflict" or
+                 re.search(r"pre[ _-]?release|beta|preview", metadata.get("description") or "", re.I))
+    executables = record.get("executables", []) + record.get("resolution", {}).get("executables", [])
+    has_matlab = any(e.get("executable") == "matlab" and e.get("evidence") != "preexisting_path"
+                     and root in Path(e.get("realpath") or "").parents for e in executables)
+
+    findings = []
+    for rule in rules:
+        if rule.get("platform") and platform and rule["platform"] != platform:
+            continue
+        reason = None
+        if uncertain:
+            reason = "Verify the installation root and consistent production release metadata."
+        elif "release" in rule and release != release_key(rule["release"], "matlab"):
+            continue
+        elif "before_release" in rule and release >= release_key(rule["before_release"], "matlab"):
+            continue
+        elif "build" in rule and build and build != rule["build"]:
+            continue
+        elif "before_update" in rule and update is not None and update >= rule["before_update"]:
+            continue
+        elif rule.get("platform") and not platform:
+            reason = "Recollect on the target to verify the operating system."
+        elif "component" in rule and metadata.get("components", {}).get(rule["component"]) != "present":
+            reason = "Check whether Simulink is installed in this MATLAB release."
+        elif "component" not in rule and not has_matlab:
+            reason = "Verify the MATLAB executable in this installation root."
+        elif "build" in rule and build is None:
+            reason = "Verify the exact installed build in VersionInfo.xml."
+        elif "before_update" in rule and update is None:
+            reason = "Verify the installed update in VersionInfo.xml."
+        finding = {"id": rule["id"], "source": rule["source"],
+                   "status": "review_required" if reason else "affected",
+                   "action": reason or rule["action"]}
+        if root and not uncertain:
+            finding["install_root"] = str(root)
+        findings.append(finding)
+    state = "review_required" if findings else "no_match"
+    if any(f["status"] == "affected" for f in findings):
+        state = "affected"
+    return {"security_status": state, "security_findings": findings}
 
 
 def failed(system, status, applications):
@@ -506,9 +619,10 @@ def rows(snapshots, apps):
                 status, source = compare_release(r, app)
                 resolved = r.get("resolution", {}).get("executables", [])
                 executable_records = r.get("executables", []) + [p for p in resolved if p["evidence"] != "preexisting_path"]
+                maintenance = maintenance_assessment(r, app, status)
                 yield {
                     "system": snap["system"], "site": snap.get("site"), "application": app_id, "module": r["module"],
-                    **maintenance_assessment(r, app, status),
+                    **maintenance, **security_assessment(r, app, status, maintenance, snap.get("platform")),
                     "module_version": r["module_version"], "latest_release": app.get("latest_release"),
                     "status": status, "release_evidence": source, "availability": r["availability"],
                     "default_for": "; ".join(r.get("default_for", [])),
@@ -563,9 +677,17 @@ def summary_rows(snapshots, apps, records):
                 review += "; maintenance not fully verified"
             if any(r["status"] == "older_release" for r in default) and "matches_release" in states:
                 review += "; default differs from vendor release"
+            assessments = [r.get("security_status") for r in subset if r.get("module")]
+            security_counts = []
+            for key, caption in (("affected", "Affected"), ("review_required", "Review required"),
+                                 ("no_match", "No matching catalog rule"), ("no_rules", "No advisory rules configured")):
+                count = assessments.count(key)
+                if count:
+                    security_counts.append(f"{caption} ({count})")
+            security_review = ", ".join(security_counts) or "No module evidence assessed"
             summary.append({"system": snap["system"], "site": snap.get("site"), "application": app_id,
                             "target_release": app.get("latest_release"), "visible_modules": len(visible),
-                            "defaults": "; ".join(defaults), "review": review})
+                            "defaults": "; ".join(defaults), "review": review, "security_review": security_review})
     return summary
 
 
@@ -575,7 +697,7 @@ def html_report(records, summary, apps, catalog, snapshots):
 
     def badge(value):
         tone = ("good" if value in ("matches_release", "matches_reviewed_update")
-                else "warn" if value in ("older_release", "older_reviewed_update", "version_evidence_conflict", "update_evidence_conflict")
+                else "warn" if value in ("older_release", "older_reviewed_update", "version_evidence_conflict", "update_evidence_conflict", "affected", "review_required")
                 else "neutral")
         return f'<span class="badge {tone}">{esc(value)}</span>'
 
@@ -595,7 +717,17 @@ def html_report(records, summary, apps, catalog, snapshots):
         url = app.get("source", "")
         link = f'<a href="{esc(url)}">Release source</a>' if url.startswith("https://") else esc(url)
         sources.append([esc(app.get("display")), esc(app.get("latest_release")), link])
-    summaries = [[esc(r.get(k)) for k in ("system","site","application","target_release","visible_modules","defaults","review")] for r in summary]
+    summaries = [[esc(r.get(k)) for k in ("system","site","application","target_release","visible_modules","defaults","review","security_review")] for r in summary]
+    actions = []
+    for r in records:
+        for finding in r.get("security_findings", []):
+            url = finding.get("source", "")
+            source = (f'<a href="{esc(url)}">{esc(finding["id"])}</a>' if url.startswith("https://")
+                      else f'{esc(finding["id"])} ({esc(url)})')
+            actions.append([esc(r["system"]), esc(r.get("module")), badge(finding["status"]), source,
+                            esc(finding["action"]), esc(finding.get("install_root"))])
+    security = (table(["System", "Module", "Assessment", "Advisory", "Action", "Confirmed install root"], actions)
+                if actions else "<p>No catalog actions identified in the collected evidence. See coverage by system below.</p>")
     details = []
     detail_keys = ("module_version", "default_for", "modulefile", "modulefile_realpath", "modulefile_sha256",
                    "listed_modulepaths", "alias_targets", "install_roots", "install_realpaths", "executables", "executable_realpaths",
@@ -605,7 +737,7 @@ def html_report(records, summary, apps, catalog, snapshots):
         evidence = "<details><summary>Paths &amp; evidence</summary><dl>" + "".join(f"<dt>{esc(k.replace('_',' '))}</dt><dd>{esc(r.get(k))}</dd>" for k in detail_keys) + "</dl></details>"
         details.append([esc(r.get("system")), esc(r.get("application")), esc(r.get("module")), esc(r.get("observed_release")),
                         badge(r.get("status")), esc(r.get("release_evidence")), esc(r.get("product_version")), esc(r.get("installed_update")), esc(r.get("latest_update_for_release")),
-                        badge(r.get("maintenance_status")), esc(r.get("update_evidence")), evidence])
+                        badge(r.get("maintenance_status")), esc(r.get("update_evidence")), badge(r.get("security_status")), evidence])
     return """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>HPC software inventory</title><style>
 :root{font-family:system-ui,-apple-system,sans-serif;color:#172535;background:#f2f5f8}
@@ -619,9 +751,10 @@ details{min-width:120px}summary{cursor:pointer;color:#146e79;font-weight:600}dl{
 @media print{body{background:white}main{padding:10px}.table-wrap{overflow:visible}table{font-size:10px}.metric{padding:8px}}
 </style></head><body><main><header><h1>HPC software inventory</h1><p>Cross-system application release and maintenance evidence · Catalog reviewed """ + esc(catalog.get("reviewed")) + "</p></header>" + (
         '<div class="metrics">' + cards + '</div><p>Release and maintenance indicators are not patch or security certification. Labels and path hints are provisional; unknowns require review.</p>'
+        + "<h2>Security actions</h2>" + security
         + "<h2>Vendor release baseline</h2>" + table(["Application", "Latest release family", "Source"], sources)
-        + "<h2>System review</h2>" + table(["System", "Site", "Application", "Target release", "Visible modules", "Default release evidence", "Review"], summaries)
-        + "<h2>Module and installation evidence</h2>" + table(["System", "Application", "Module", "Observed release", "Release comparison", "Release evidence", "Installed build", "Installed update", "Reviewed update for release", "Maintenance comparison", "Update evidence", "Details"], details)
+        + "<h2>System review</h2>" + table(["System", "Site", "Application", "Target release", "Visible modules", "Default release evidence", "Review", "Security coverage by module"], summaries)
+        + "<h2>Module and installation evidence</h2>" + table(["System", "Application", "Module", "Observed release", "Release comparison", "Release evidence", "Installed build", "Installed update", "Reviewed update for release", "Maintenance comparison", "Update evidence", "Security assessment", "Details"], details)
         + "<p>Full exports: report.txt · inventory.csv · assessment.json · snapshot.json. Missing visible modules do not prove absence.</p></main></body></html>")
 
 
@@ -717,6 +850,19 @@ def terminal_report(snapshots, apps, catalog, width=100, color=False):
     add("=" * width, tone="heading")
     add(f"Systems: {len(snapshots)}  |  Collected: {successful}/{len(snapshots)}  |  Catalog: {terminal_text(catalog.get('reviewed'), 'unreviewed')}")
     add("Release and update comparisons are evidence-based; unknowns are not patch certification.", tone="muted")
+    add()
+    add("SECURITY ACTIONS", tone="heading")
+    actions = [(r, finding) for r in computed.values() for finding in r.get("security_findings", [])]
+    for r, finding in actions:
+        tone = "error" if finding["status"] == "affected" else "review"
+        label = finding["status"].replace("_", " ").upper()
+        add(f"{label}  {r['system']}  |  {r['module']}  |  {finding['id']}", tone=tone)
+        field("Action", finding["action"], tone=tone)
+        if finding.get("install_root"):
+            field("Confirmed root", finding["install_root"])
+        field("Source", finding.get("source"))
+    if not actions:
+        add("No catalog actions identified in the collected evidence. See coverage by system below.")
 
     for snap in snapshots:
         system = snap["system"]
@@ -742,6 +888,7 @@ def terminal_report(snapshots, apps, catalog, width=100, color=False):
             add()
             add(f"{display}  |  {count} visible" + (f" + {hidden} hierarchy-only" if hidden else "") + f"  |  Vendor release: {vendor}",
                 tone="heading")
+            field("Security coverage", system_summary["security_review"], depth=2)
             if not records:
                 missing = computed.get((system, app_id, None), {}).get("status", "not_collected")
                 add("No visible module in this context." if missing == "not_visible" else "Discovery status: " + terminal_text(missing), "  ", tone="review")
@@ -776,6 +923,8 @@ def terminal_report(snapshots, apps, catalog, width=100, color=False):
                     field("Default for", ", ".join(record["default_for"]))
                 field("Release", f"{observed_value} ({source})")
                 verdict, tone = release_status.get(r.get("status"), (terminal_text(r.get("status")), "review"))
+                if r.get("status") == "older_release":
+                    verdict = f"Release upgrade available to {vendor}"
                 field("Release review", verdict, tone=tone)
                 kind = "MR" if app.get("version_scheme") == "tecplot" else "Update"
                 installed = r.get("installed_update")
@@ -785,6 +934,8 @@ def terminal_report(snapshots, apps, catalog, width=100, color=False):
                 field("Installed update", installed_text)
                 field("Reviewed target", target_text + (f" for {observed_value}" if target is not None else " for this release"))
                 verdict, tone = update_status.get(r.get("maintenance_status"), (terminal_text(r.get("maintenance_status")), "review"))
+                if r.get("maintenance_status") == "older_reviewed_update":
+                    verdict = f"Maintenance update available for {observed_value} ({target_text})"
                 field("Update review", verdict, tone=tone)
                 field("Product build", terminal_text(r.get("product_version"), "unknown"))
                 if r.get("latest_build_for_release"):
@@ -845,27 +996,38 @@ def width_arg(value):
 def report(snapshots, apps, catalog, dest, show_terminal=False, width=None, color=False):
     dest = Path(dest)
     dest.mkdir(parents=True, exist_ok=True)
-    fields = ("system site application module module_version latest_release status release_evidence observed_release installed_update update_evidence latest_update_for_release latest_build_for_release build_status maintenance_status maintenance_reviewed maintenance_source availability default_for modulefile modulefile_realpath modulefile_sha256 listed_modulepaths path_dirs alias_targets install_roots install_realpaths executables executable_realpaths preexisting_executables product_release product_version product_description show_status resolution_status").split()
+    fields = ("system site application module security_status security_findings module_version latest_release status release_evidence observed_release installed_update update_evidence latest_update_for_release latest_build_for_release build_status maintenance_status maintenance_reviewed maintenance_source availability default_for modulefile modulefile_realpath modulefile_sha256 listed_modulepaths path_dirs alias_targets install_roots install_realpaths executables executable_realpaths preexisting_executables product_release product_version product_description show_status resolution_status").split()
     records = list(rows(snapshots, apps))
     summary = summary_rows(snapshots, apps, records)
     with (dest / "inventory.csv").open("w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=fields)
         writer.writeheader()
-        writer.writerows(records)
+        for row in records:
+            writer.writerow(dict(row, security_findings=json.dumps(row.get("security_findings", []), ensure_ascii=False)))
     lines = ["# Application module inventory", "", "Vendor release baseline reviewed: " + catalog.get("reviewed", "unknown"), "",
-             "Comparison is to reviewed releases and maintenance levels, not a determination of patch/security compliance. Module labels and installation-path hints are provisional.", "",
-             "| Application | Vendor release | Source |", "|---|---|---|"]
+             "Release and maintenance comparisons use the reviewed vendor baselines. Security findings use the advisory rules in the catalog. Module labels and installation-path hints are provisional.", "",
+             "## Security actions", ""]
+    actions = [(r, finding) for r in records for finding in r.get("security_findings", [])]
+    if actions:
+        lines += ["| System | Module | Assessment | Advisory | Action | Confirmed install root | Source |", "|---|---|---|---|---|---|---|"]
+        for r, finding in actions:
+            values = (r["system"], r.get("module"), finding["status"], finding["id"], finding["action"],
+                      finding.get("install_root"), finding.get("source"))
+            lines.append("| " + " | ".join(html.escape(md_cell(value), quote=False) for value in values) + " |")
+    else:
+        lines.append("No catalog actions identified in the collected evidence. See coverage by system below.")
+    lines += ["", "## Vendor release baseline", "", "| Application | Vendor release | Source |", "|---|---|---|"]
     for a in apps.values():
         lines.append("| " + " | ".join(map(md_cell, [a.get("display"), a.get("latest_release"), a.get("source")])) + " |")
     lines += ["", "## Cross-system review", "",
-              "| System | Application | Target release | Visible modules | Default release evidence | Review |",
-              "|---|---|---|---:|---|---|"]
+              "| System | Application | Target release | Visible modules | Default release evidence | Review | Security coverage by module |",
+              "|---|---|---|---:|---|---|---|"]
     for r in summary:
-        lines.append("| " + " | ".join(md_cell(r.get(k)) for k in ("system", "application", "target_release", "visible_modules", "defaults", "review")) + " |")
-    lines += ["", "## Module detail", "", "| System | Application | Module | Observed release | Release comparison | Release evidence | Installed update | Reviewed update | Maintenance comparison | Update evidence | Install path |",
-              "|---|---|---|---|---|---|---:|---:|---|---|---|"]
+        lines.append("| " + " | ".join(md_cell(r.get(k)) for k in ("system", "application", "target_release", "visible_modules", "defaults", "review", "security_review")) + " |")
+    lines += ["", "## Module detail", "", "| System | Application | Module | Observed release | Release comparison | Release evidence | Installed update | Reviewed update | Maintenance comparison | Update evidence | Security assessment | Install path |",
+              "|---|---|---|---|---|---|---:|---:|---|---|---|---|"]
     for r in records:
-        lines.append("| " + " | ".join(md_cell(r.get(f)) for f in ("system", "application", "module", "observed_release", "status", "release_evidence", "installed_update", "latest_update_for_release", "maintenance_status", "update_evidence", "install_realpaths")) + " |")
+        lines.append("| " + " | ".join(md_cell(r.get(f)) for f in ("system", "application", "module", "observed_release", "status", "release_evidence", "installed_update", "latest_update_for_release", "maintenance_status", "update_evidence", "security_status", "install_realpaths")) + " |")
     lines += ["", "See report.txt for terminal review, report.html for a browser-friendly review, inventory.csv for all paths, assessment.json for machine-readable comparisons, and snapshot.json for raw evidence. Missing visible modules do not prove software is absent."]
     (dest / "report.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
     (dest / "report.html").write_text(html_report(records, summary, apps, catalog, snapshots), encoding="utf-8")
@@ -897,10 +1059,15 @@ def load_snapshots(paths):
     return list(results.values())
 
 
-def fingerprint(record):
+def fingerprint(record, compare_components=True):
     # Compare concrete evidence, not timestamps of collection or directory mtime.
     def files(items):
         return [{k: i.get(k) for k in ("path", "realpath", "link_target", "sha256", "size", "mtime_ns", "unreadable")} for i in items]
+    def metadata(value):
+        # The XML fingerprint already covers its general-release description.
+        return {k: v for k, v in value.items()
+                if k != "general_release" and (compare_components or k != "components")}
+    primary = record.get("product_metadata", {})
     roots = [{k: i.get(k) for k in ("path", "realpath", "link_target", "unreadable")} for i in record.get("install_roots", [])]
     return {"modulefile": files([record["modulefile"]]) if record.get("modulefile") else [],
             "listed_files": files(record.get("listed_files", [])),
@@ -909,8 +1076,8 @@ def fingerprint(record):
             "install_roots": roots,
             "executables": files(record.get("executables", [])),
             "loaded_executables": files([e for e in record.get("resolution", {}).get("executables", []) if e["evidence"] != "preexisting_path"]),
-            "product_metadata": record.get("product_metadata", {}),
-            "product_metadata_candidates": record.get("product_metadata_candidates", [record["product_metadata"]] if record.get("product_metadata") else [])}
+            "product_metadata": metadata(primary),
+            "product_metadata_candidates": [metadata(m) for m in record.get("product_metadata_candidates", [primary] if primary else [])]}
 
 
 def diff(before, after):
@@ -938,7 +1105,9 @@ def diff(before, after):
                 elif l.get("show_status") != "ok" or r.get("show_status") != "ok" or (a.get("resolution_enabled") and (l.get("resolution", {}).get("status") != "ok" or r.get("resolution", {}).get("status") != "ok")):
                     item["status"] = "inspection_incomplete"
                 else:
-                    m, n = fingerprint(l), fingerprint(r)
+                    # An older collector never checked for the block library.
+                    components_collected = all("components" in row.get("product_metadata", {}) for row in (l, r))
+                    m, n = fingerprint(l, components_collected), fingerprint(r, components_collected)
                     fields = [k for k in m if m[k] != n[k]]
                     item.update(status="evidence_changed" if fields else "no_observed_change",
                                 changed_fields=fields)
@@ -953,6 +1122,8 @@ def select_apps(catalog, names):
     if names:
         apps = {a: apps[a] for a in names}
     for app in apps.values():
+        for rule in app.get("advisories", []):
+            validate_advisory(rule, app.get("version_scheme"))
         for value in app["module_names"] + app["executables"]:
             if not NAME.fullmatch(value) or "/" in value:
                 raise ValueError("Invalid application name or executable: " + value)
@@ -967,6 +1138,27 @@ def select_apps(catalog, names):
             if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", value):
                 raise ValueError("Invalid root variable: " + value)
     return apps
+
+
+def validate_advisory(rule, scheme):
+    # Reject unsupported selectors. Ignoring one could broaden a removal recommendation.
+    fields = {"id", "source", "action", "release", "before_release", "before_update",
+              "build", "component", "platform"}
+    if not isinstance(rule, dict) or scheme != "matlab" or rule.keys() - fields:
+        raise ValueError("Invalid MATLAB advisory or unsupported selector")
+    if any(not isinstance(rule.get(k), str) or not rule[k].strip() for k in ("id", "source", "action")):
+        raise ValueError("An advisory requires an ID, source and action")
+    bounds = rule.keys() & {"release", "before_release"}
+    if len(bounds) != 1 or not re.fullmatch(r"R20\d\d[ab]", str(rule[next(iter(bounds))])):
+        raise ValueError("Specify one MATLAB release or exclusive before_release for " + rule["id"])
+    if "before_update" in rule and ("release" not in rule or type(rule["before_update"]) is not int or rule["before_update"] < 1):
+        raise ValueError("before_update requires an exact release and a positive integer")
+    if "build" in rule and ("release" not in rule or not re.fullmatch(r"\d+(?:\.\d+){3}", str(rule["build"]))):
+        raise ValueError("build requires an exact release and full dotted build number")
+    if "component" in rule and rule["component"] != "simulink":
+        raise ValueError("Unsupported advisory component")
+    if "platform" in rule and rule["platform"] not in ("linux", "darwin", "win32"):
+        raise ValueError("Unsupported advisory platform")
 
 
 def parser():

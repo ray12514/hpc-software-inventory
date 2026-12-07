@@ -39,6 +39,10 @@ If you want to inspect only one application, add `--app matlab` or
 `--resolve`. Preserve the generated snapshot if you plan to compare it
 against another system or a later installation.
 
+For MATLAB, read **SECURITY ACTIONS** at the top of the terminal report.
+Each finding names the module, advisory and next action. The module detail
+also shows the cumulative update for its own release and the latest release family.
+
 The local `--system` is only the report label for the current system, not a remote connection or hostname lookup. Use `--site` for an optional center label.
 
 To sweep multiple systems from one authorized login host instead, copy
@@ -185,11 +189,11 @@ Each output directory contains:
 | `report.html` | Standalone, browser-friendly report with summary cards, cross-system review, release/update comparisons and expandable paths; no external assets |
 | `report.md` | Markdown system-by-application overview and module detail |
 | `inventory.csv` | One row per advertised module; paths, alias targets, product version/update metadata and status, filterable in a spreadsheet |
-| `assessment.json` | Computed system review and rows including observed release, installed update, reviewed update, build evidence, maintenance status and source |
+| `assessment.json` | Computed system review and rows with release, update, build, and security findings including source, action and confirmed root when available |
 | `snapshot.json` | Raw structured evidence, comparator catalog, full path/symlink and file fingerprint records |
 
-The catalog is a maintained **release-family and maintenance baseline** checked against
-vendor sources on December 4, 2026:
+The catalog includes release families, dated maintenance targets and reviewed advisories.
+The release-family targets are:
 
 | Product | Latest release | Vendor announcement |
 | --- | --- | --- |
@@ -228,6 +232,39 @@ Status interpretation:
   Executables already on PATH are marked as preexisting, not attributed
   to the loaded application.
 
+### MATLAB security actions
+
+The bundled catalog includes **CVE-2026-105043**, which applies to **Simulink before R2026b**.
+The inventory reads the release from `VersionInfo.xml` and checks for the standard Simulink
+block library in that same installation. A confirmed finding names the canonical install
+directory and recommends upgrading Simulink to R2026b or later. A module named `25.1`
+(R2025a) or `25.2` (R2025b) can identify a release family. The label alone cannot
+establish which products are installed there. [CVE record](https://nvd.nist.gov/vuln/detail/cve-2026-105043) · [MathWorks version mapping](https://www.mathworks.com/support/requirements/previous-releases.html)
+
+| Report status | How to use it |
+| --- | --- |
+| `affected` | The captured installation evidence meets a reviewed rule. Follow its action and source for the listed root. Aliases can point to the same installation |
+| `review_required` | Check the missing or conflicting evidence named in the action. Older snapshots lack component evidence. Recollect with the updated inventory to check the installed library |
+| `no_match` | The evidence falls outside the configured rules. Coverage is limited to those rules |
+| `no_rules` | The selected catalog has no advisories for this application |
+
+The check covers module-visible installations and inspects one known Simulink library
+layout. An absent or unreadable marker leaves component presence unknown. A full
+vulnerability scanner can also examine bundled third-party libraries and installations
+outside the module tree.
+
+To report a site retirement decision, copy `catalog.json` to a private location and
+append a rule under `applications.matlab.advisories`. Specify an `id`, a `source`
+(the advisory or ticket), an `action`, and the exact affected `release`. Narrow the
+rule with an exact four-part `build`, an exclusive `before_update` number, or both.
+Optional `platform` values are `linux`, `darwin` and `win32`. The supported component
+selector is `"component": "simulink"`. A documented cross-release boundary can use
+`before_release` in place of `release`. Use a removal action only for the scope
+specified by the site or vendor. A missing prerequisite produces a verification
+message. The tool only reports actions. Pass the private file with `--catalog`
+when collecting or running `report` on saved snapshots. MathWorks Bug Reports
+can be filtered by product, release and the **Security Issue** type. [MathWorks Bug Reports FAQ](https://www.mathworks.com/support/bug_reports/faq.html)
+
 ### Release vs. maintenance updates
 
 The release-family comparison uses the latest vendor release. The separate
@@ -252,9 +289,12 @@ and [Tecplot release history](https://tecplot.com/products/tecplot-360/tecplot-3
 or [Tecplot Downloads](https://tecplot.com/downloads/) on a connected workstation.
 The public Tecplot history lists 2025 R2 Maintenance Release 2 (April 20, 2026)
 and 2024 R1 Maintenance Release 1 (December 2, 2024). These are recorded
-with sources and review dates. MathWorks update numbers for R2026b, R2026a,
-and R2025b are left unverified until confirmed in the vendor downloads
-or official update information; do not infer an update number from its date.
+with sources and review dates. The December 7, 2026 MATLAB review covers R2019a
+through R2026b. For example, R2025a has a reviewed target of Update 1 and
+R2025b has Update 7. To refresh these numbers, check the numbered Linux installer
+linked for each family on the MathWorks Runtime page. MathWorks documents that
+these installers correspond to the latest MATLAB software update for that release.
+Install licensed MATLAB updates using MathWorks Downloads. [Update mapping](https://www.mathworks.com/support/faq/matlab-runtime-update-faq.html) · [Download table](https://www.mathworks.com/products/compiler/matlab-runtime.html)
 
 For each confirmed release, edit its entry under the application's
 `maintenance` object, setting `latest_update` to the verified integer

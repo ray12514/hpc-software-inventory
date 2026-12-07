@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "reviewed": "2026-12-04",
+  "reviewed": "2026-12-07",
   "applications": {
     "matlab": {
       "display": "MATLAB",
@@ -22,26 +22,113 @@
       "release_date": "2026-09-24",
       "source": "https://www.mathworks.com/company/newsroom/mathworks-introduces-release-2026b-of-matlab-and-simulink.html",
       "notes": "Release family plus separately reviewed cumulative update targets. Unconfirmed targets remain null.",
-      "maintenance_source": "https://www.mathworks.com/help/install/ug/update-mathworks-software-with-internet.html",
+      "maintenance_source": "https://www.mathworks.com/support/faq/matlab-runtime-update-faq.html",
       "downloads_source": "https://www.mathworks.com/downloads/",
+      "advisories": [
+        {
+          "id": "CVE-2026-105043",
+          "component": "simulink",
+          "before_release": "R2026b",
+          "action": "Upgrade Simulink to R2026b or later. Use trusted models until migration.",
+          "source": "https://nvd.nist.gov/vuln/detail/cve-2026-105043"
+        }
+      ],
       "maintenance": {
         "R2026b": {
-          "latest_update": null,
-          "reviewed": "2026-12-04",
-          "source": "https://www.mathworks.com/help/install/ug/update-mathworks-software-with-internet.html",
-          "notes": "Exact latest cumulative update not confirmed from publicly accessible vendor information. Verify in MathWorks Downloads."
+          "latest_update": 3,
+          "reviewed": "2026-12-07",
+          "source": "https://www.mathworks.com/products/compiler/matlab-runtime.html",
+          "notes": "MathWorks lists MATLAB_Runtime_R2026b_Update_3_glnxa64.zip. Its Runtime update FAQ maps the listed installer to the latest MATLAB software update for the release."
         },
         "R2026a": {
-          "latest_update": null,
-          "reviewed": "2026-12-04",
-          "source": "https://www.mathworks.com/help/install/ug/update-mathworks-software-with-internet.html",
-          "notes": "Exact latest cumulative update not confirmed from publicly accessible vendor information. Verify in MathWorks Downloads."
+          "latest_update": 5,
+          "reviewed": "2026-12-07",
+          "source": "https://www.mathworks.com/products/compiler/matlab-runtime.html",
+          "notes": "MathWorks lists MATLAB_Runtime_R2026a_Update_5_glnxa64.zip. Its Runtime update FAQ maps the listed installer to the latest MATLAB software update for the release."
         },
         "R2025b": {
-          "latest_update": null,
-          "reviewed": "2026-12-04",
-          "source": "https://www.mathworks.com/help/install/ug/update-mathworks-software-with-internet.html",
-          "notes": "Exact latest cumulative update not confirmed from publicly accessible vendor information. Verify in MathWorks Downloads."
+          "latest_update": 7,
+          "reviewed": "2026-12-07",
+          "source": "https://www.mathworks.com/products/compiler/matlab-runtime.html",
+          "notes": "MathWorks lists MATLAB_Runtime_R2025b_Update_7_glnxa64.zip. Its Runtime update FAQ maps the listed installer to the latest MATLAB software update for the release."
+        },
+        "R2025a": {
+          "latest_update": 1,
+          "reviewed": "2026-12-07",
+          "source": "https://www.mathworks.com/products/compiler/matlab-runtime.html",
+          "notes": "MathWorks lists MATLAB_Runtime_R2025a_Update_1_glnxa64.zip. Its Runtime update FAQ maps the listed installer to the latest MATLAB software update for the release."
+        },
+        "R2024b": {
+          "latest_update": 10,
+          "reviewed": "2026-12-07",
+          "source": "https://www.mathworks.com/products/compiler/matlab-runtime.html",
+          "notes": "MathWorks lists MATLAB_Runtime_R2024b_Update_10_glnxa64.zip. Its Runtime update FAQ maps the listed installer to the latest MATLAB software update for the release."
+        },
+        "R2024a": {
+          "latest_update": 9,
+          "reviewed": "2026-12-07",
+          "source": "https://www.mathworks.com/products/compiler/matlab-runtime.html",
+          "notes": "MathWorks lists MATLAB_Runtime_R2024a_Update_9_glnxa64.zip. Its Runtime update FAQ maps the listed installer to the latest MATLAB software update for the release."
+        },
+        "R2023b": {
+          "latest_update": 11,
+          "reviewed": "2026-12-07",
+          "source": "https://www.mathworks.com/products/compiler/matlab-runtime.html",
+          "notes": "MathWorks lists MATLAB_Runtime_R2023b_Update_11_glnxa64.zip. Its Runtime update FAQ maps the listed installer to the latest MATLAB software update for the release."
+        },
+        "R2023a": {
+          "latest_update": 8,
+          "reviewed": "2026-12-07",
+          "source": "https://www.mathworks.com/products/compiler/matlab-runtime.html",
+          "notes": "MathWorks lists MATLAB_Runtime_R2023a_Update_8_glnxa64.zip. Its Runtime update FAQ maps the listed installer to the latest MATLAB software update for the release."
+        },
+        "R2022b": {
+          "latest_update": 10,
+          "reviewed": "2026-12-07",
+          "source": "https://www.mathworks.com/products/compiler/matlab-runtime.html",
+          "notes": "MathWorks lists MATLAB_Runtime_R2022b_Update_10_glnxa64.zip. Its Runtime update FAQ maps the listed installer to the latest MATLAB software update for the release."
+        },
+        "R2022a": {
+          "latest_update": 9,
+          "reviewed": "2026-12-07",
+          "source": "https://www.mathworks.com/products/compiler/matlab-runtime.html",
+          "notes": "MathWorks lists MATLAB_Runtime_R2022a_Update_9_glnxa64.zip. Its Runtime update FAQ maps the listed installer to the latest MATLAB software update for the release."
+        },
+        "R2021b": {
+          "latest_update": 8,
+          "reviewed": "2026-12-07",
+          "source": "https://www.mathworks.com/products/compiler/matlab-runtime.html",
+          "notes": "MathWorks lists MATLAB_Runtime_R2021b_Update_8_glnxa64.zip. Its Runtime update FAQ maps the listed installer to the latest MATLAB software update for the release."
+        },
+        "R2021a": {
+          "latest_update": 8,
+          "reviewed": "2026-12-07",
+          "source": "https://www.mathworks.com/products/compiler/matlab-runtime.html",
+          "notes": "MathWorks lists MATLAB_Runtime_R2021a_Update_8_glnxa64.zip. Its Runtime update FAQ maps the listed installer to the latest MATLAB software update for the release."
+        },
+        "R2020b": {
+          "latest_update": 8,
+          "reviewed": "2026-12-07",
+          "source": "https://www.mathworks.com/products/compiler/matlab-runtime.html",
+          "notes": "MathWorks lists MATLAB_Runtime_R2020b_Update_8_glnxa64.zip. Its Runtime update FAQ maps the listed installer to the latest MATLAB software update for the release."
+        },
+        "R2020a": {
+          "latest_update": 8,
+          "reviewed": "2026-12-07",
+          "source": "https://www.mathworks.com/products/compiler/matlab-runtime.html",
+          "notes": "MathWorks lists MATLAB_Runtime_R2020a_Update_8_glnxa64.zip. Its Runtime update FAQ maps the listed installer to the latest MATLAB software update for the release."
+        },
+        "R2019b": {
+          "latest_update": 9,
+          "reviewed": "2026-12-07",
+          "source": "https://www.mathworks.com/products/compiler/matlab-runtime.html",
+          "notes": "MathWorks lists MATLAB_Runtime_R2019b_Update_9_glnxa64.zip. Its Runtime update FAQ maps the listed installer to the latest MATLAB software update for the release."
+        },
+        "R2019a": {
+          "latest_update": 9,
+          "reviewed": "2026-12-07",
+          "source": "https://www.mathworks.com/products/compiler/matlab-runtime.html",
+          "notes": "MathWorks lists MATLAB_Runtime_R2019a_Update_9_glnxa64.zip. Its Runtime update FAQ maps the listed installer to the latest MATLAB software update for the release."
         }
       }
     },

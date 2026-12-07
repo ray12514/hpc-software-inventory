@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import zipfile
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -138,6 +139,102 @@ EOF
         after = self.collect()
         self.assertIn("product_metadata", inv.diff([before], [after])[0]["changed_fields"])
 
+    def test_base_update_requires_explicit_product_metadata(self):
+        root = "<release>R2025b</release><version>25.2.0.123</version>"
+        for description, expected in (("<description/>", 0), ("", None),
+                                      ("<description>Prerelease</description>", None)):
+            self.metadata.write_text("<root>" + root + description + "</root>")
+            metadata, = inv.matlab_metadata_candidates([self.mat])
+            self.assertEqual(inv.metadata_update(metadata, "matlab"), expected)
+        self.assertIsNone(inv.metadata_update({"description": "", "version": "25.2.0.123"}, "matlab"))
+
+    def test_diff_handles_older_collectors_without_component_probe(self):
+        current = self.collect()
+        historical = json.loads(json.dumps(current))
+        for record in historical["applications"]["matlab"]["records"]:
+            for meta in [record["product_metadata"], *record["product_metadata_candidates"]]:
+                meta.pop("components")
+                meta.pop("general_release")
+        self.assertTrue(all(row["status"] == "no_observed_change" for row in inv.diff([historical], [current])))
+
+    def test_unrecognized_advisory_constraints_do_not_broaden_a_rule(self):
+        app = self.apps["matlab"]
+        for changes in ({"fixed_version": "25.2"}, {"before_update": 2},
+                        {"platform": "unix"}, {"component": "uninspected-toolbox"}):
+            rule = dict(app["advisories"][0], **changes)
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                inv.validate_advisory(rule, "matlab")
+
+    def test_default_simulink_advisory_bound_to_installed_component(self):
+        marker = self.mat / "toolbox/simulink/blocks/library/simulink.slx"
+        marker.parent.mkdir(parents=True)
+        with zipfile.ZipFile(marker, "w") as library:
+            library.writestr("[Content_Types].xml", "<Types/>")
+            library.writestr("simulink/blockdiagram.xml", "<ModelInformation/>")
+        snap = self.collect()
+        self.assertEqual(snap["platform"], sys.platform)
+        row = next(inv.rows([snap], self.apps))
+        finding = next(f for f in row["security_findings"] if f["id"] == "CVE-2026-105043")
+        self.assertEqual(finding["status"], "affected")
+        self.assertEqual(finding["install_root"], str(self.mat.resolve()))
+        self.assertFalse(finding["action"].lower().startswith("remove"))
+        tecplot = next(r for r in inv.rows([snap], self.apps) if r["application"] == "tecplot")
+        self.assertNotIn("CVE-2026-105043", [f["id"] for f in tecplot["security_findings"]])
+
+        record = snap["applications"]["matlab"]["records"][0]
+        # A historical snapshot can lack component evidence, even when today's filesystem has it.
+        metadata = record["product_metadata"]
+        metadata.pop("components")
+        snap.pop("platform")
+        pending = next(inv.rows([snap], self.apps))["security_findings"]
+        self.assertEqual(next(f["status"] for f in pending if f["id"] == finding["id"]), "review_required")
+        self.current.unlink()
+        self.current.symlink_to(self.new_mat, target_is_directory=True)
+        # Use the version-neutral alias to avoid the intentionally conflicting R2025b module label.
+        fixed = next(r for r in inv.rows([self.collect()], self.apps) if r.get("module") == "MATLAB/stable")
+        self.assertNotIn(finding["id"], [f["id"] for f in fixed["security_findings"]])
+
+    def test_site_removal_rule_requires_all_selectors_and_consistent_evidence(self):
+        rule = {"id": "SITE-EXAMPLE", "release": "R2025b", "before_update": 3,
+                "build": "25.2.0.123", "platform": "linux",
+                "source": "https://example.org/site-advisory", "action": "Remove this installation under the site retirement policy."}
+        self.apps["matlab"]["advisories"] = [rule]
+        apps = inv.select_apps(self.catalog, ["matlab"])
+        snap = self.collect()
+        snap["platform"] = "linux"
+        row = next(inv.rows([snap], apps))
+        self.assertEqual(row["security_status"], "affected")
+        self.assertEqual(row["security_findings"][0]["action"], rule["action"])
+        self.assertEqual(row["security_findings"][0]["install_root"], str(self.mat.resolve()))
+
+        record = snap["applications"]["matlab"]["records"][0]
+        metadata = record["product_metadata"]
+        cases = (
+            ("fixed_update", metadata, {"description": "Update 3"}, "no_match"),
+            ("different_build", metadata, {"version": "25.2.0.777"}, "no_match"),
+            ("different_platform", snap, {"platform": "darwin"}, "no_match"),
+            ("unknown_platform", snap, {"platform": None}, "review_required"),
+            ("unknown_build", metadata, {"version": None}, "review_required"),
+            ("unknown_update", metadata, {"description": ""}, "review_required"),
+            ("conflicting_label", record, {"module_version": "R2024a"}, "review_required"),
+            ("incomplete_show", record, {"show_status": "failed"}, "review_required"),
+            ("conflicting_metadata", record, {"product_metadata_candidates": [metadata, dict(metadata, version="25.2.0.777")]}, "review_required"),
+            ("unrelated_executable", record, {"executables": [dict(record["executables"][0], realpath="/elsewhere/bin/matlab")]}, "review_required"),
+        )
+        for case, section, changes, expected in cases:
+            with self.subTest(case=case), patch.dict(section, changes):
+                result = next(inv.rows([snap], apps))
+                self.assertEqual(result["security_status"], expected)
+                if expected == "review_required":
+                    self.assertEqual(result["security_findings"][0]["status"], expected)
+                    self.assertFalse(result["security_findings"][0]["action"].lower().startswith("remove"))
+                else:
+                    self.assertEqual(result["security_findings"], [])
+        with patch.dict(metadata, description=""), patch.dict(record, module_version="R2025b-Update2"):
+            result = next(inv.rows([snap], apps))
+            self.assertEqual(result["update_evidence"], "module_label")
+            self.assertEqual(result["security_status"], "review_required")
+
     def test_spider_not_visible_and_partial(self):
         s = self.collect(spider=True)
         r = next(x for x in s["applications"]["matlab"]["records"] if x["module"] == "MATLAB/R2026b")
@@ -176,6 +273,7 @@ EOF
         app = self.apps["matlab"]
         status, _ = inv.compare_release(r, app)
         self.assertEqual(status, "older_release")
+        app["maintenance"]["R2025b"].update(latest_update=None, latest_build=None)
         unknown = inv.maintenance_assessment(r, app, status)
         self.assertEqual(unknown["observed_release"], "R2025b")
         self.assertEqual(unknown["installed_update"], 2)
@@ -319,7 +417,7 @@ EOF
         self.assertIsNone(inv.release_key("latest", "numeric"))
         self.assertGreater(inv.release_key("2026 R2", "tecplot"), inv.release_key("2025R10", "tecplot"))
         self.assertIsNone(inv.release_key("2026", "tecplot"))
-        self.assertIsNone(inv.release_key("25.2", "matlab"))
+        self.assertEqual(inv.release_key("25.2", "matlab"), inv.release_key("R2025b", "matlab"))
 
 
 if __name__ == "__main__":
