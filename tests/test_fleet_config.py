@@ -2,6 +2,8 @@ import contextlib
 import io
 import json
 from pathlib import Path
+import shlex
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -53,6 +55,61 @@ class FleetConfigTest(unittest.TestCase):
         status, stdout, _ = self.cli("check-config", "--system", "b")
         self.assertEqual(status, 0)
         self.assertIn("Python: auto (selected on the remote host)", stdout)
+
+    def test_offline_host_key_view_uses_actual_ssh_options_and_keeps_paths_intact(self):
+        client = "/fixture/client tools/ssh"
+        effective = ("hostname target.example\nuser own\nport 2222\nhostkeyalias installed-key\n"
+                     "userknownhostsfile ~/.ssh/site data/%k ~/.ssh/second %h\n"
+                     "globalknownhostsfile /etc/ssh/site keys\nproxyjump protected-hop\n"
+                     "proxycommand protected-command and credentials\nknownhostscommand protected-helper\n"
+                     "identityfile /private/identity\n")
+        with patch.object(inventory.shutil, "which", return_value=client), \
+             patch.object(inventory.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, effective)) as probe:
+            code, text, _ = self.cli("check-config", "--system", "b")
+        self.assertEqual(code, 0)
+        self.assertEqual(probe.call_count, 1)
+        self.assertEqual(probe.call_args[0][0], ["ssh", "-G", "-T", "-o", "ConnectTimeout=15",
+                         "-o", "StrictHostKeyChecking=yes", "-o", "BatchMode=yes", "own@gateway-b"])
+        for item in ("Offline configuration check", client, "own@gateway-b", "HostName target.example",
+                     "Primary known_hosts lookup name: installed-key", "UserKnownHostsFile: ~/.ssh/site data/%k ~/.ssh/second %h",
+                     "GlobalKnownHostsFile: /etc/ssh/site keys", "ProxyJump: configured", "ProxyCommand: configured",
+                     "KnownHostsCommand: configured"):
+            self.assertIn(item, text)
+        for private in ("protected-", "/private/identity", "[target.example]:2222"):
+            self.assertNotIn(private, text)
+        test_command = next(line.split("Strict SSH test: ", 1)[1] for line in text.splitlines() if "Strict SSH test:" in line)
+        self.assertEqual(shlex.split(test_command), [client, "-T", "-o", "ConnectTimeout=15",
+                         "-o", "StrictHostKeyChecking=yes", "-o", "BatchMode=no", "own@gateway-b", "true"])
+
+    def test_default_and_nonstandard_lookup_names_and_unprintable_paths(self):
+        for port, lookup in (("22", "2001:db8::7"), ("2222", "[2001:db8::7]:2222")):
+            with self.subTest(port=port):
+                effective = "hostname 2001:db8::7\nuser own\nport " + port + "\nuserknownhostsfile sensitive\x1b[31m\n"
+                with patch.object(inventory.shutil, "which", return_value="/fixture/ssh\x1b"), \
+                     patch.object(inventory.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, effective)) as probe:
+                    code, text, _ = self.cli("check-config", "--system", "b", "--interactive")
+                self.assertEqual(code, 0)
+                self.assertIn("BatchMode=no", probe.call_args[0][0])
+                self.assertIn("HostKeyAlias: unset", text)
+                self.assertIn("Primary known_hosts lookup name: " + lookup + "\n", text)
+                self.assertIn("UserKnownHostsFile: unavailable", text)
+                self.assertNotIn("sensitive", text)
+                self.assertNotIn("\x1b", text)
+                self.assertNotIn("Strict SSH test:", text)
+
+    def test_fleet_debug_settings_print_once_and_stay_out_of_reports(self):
+        effective = "hostname destination.invalid\nport 2200\nuser own\nuserknownhostsfile /fixture/private-host-store\n"
+        with patch.object(inventory.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, effective)) as probe, \
+             patch.object(inventory, "remote", side_effect=lambda system, site, apps, args: inventory.failed(system, "ssh_host_key_failed", apps)):
+            code, stdout, stderr = self.cli("fleet", "--system", "b", "--interactive", "--ssh-debug")
+        self.assertEqual(code, 2)
+        self.assertEqual(probe.call_count, 1)
+        self.assertIn("LogLevel=DEBUG1", probe.call_args[0][0])
+        self.assertIn("BatchMode=no", probe.call_args[0][0])
+        self.assertIn("/fixture/private-host-store", stderr)
+        self.assertNotIn("/fixture/private-host-store", stdout)
+        for report in (self.root / "out").iterdir():
+            self.assertNotIn("/fixture/private-host-store", report.read_text())
 
     def test_config_errors_name_the_file_or_setting(self):
         for content, message in [

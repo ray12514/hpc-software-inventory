@@ -156,6 +156,85 @@ module() {{
         self.assertIn("Next authentication method: keyboard-interactive", self.feedback.getvalue())
         self.assertFalse(Path(recorded.read_text()).exists())
 
+    def test_unknown_host_key_on_jump_in_batch(self):
+        result = self.remote(
+            "import sys\n"
+            "assert 'StrictHostKeyChecking=yes' in sys.argv\n"
+            "print('No ED25519 host key is known for [gateway.test]:2222 and you have requested strict checking.', file=sys.stderr)\n"
+            "print('Host key verification failed.', file=sys.stderr)\n"
+            "print('Connection closed by UNKNOWN port 65535', file=sys.stderr)\n"
+            "sys.exit(255)\n"
+        )
+        self.assertEqual(result["status"], "ssh_host_key_unknown")
+        self.assertIn("[gateway.test]:2222", self.feedback.getvalue())
+        self.assertIn("ED25519", self.feedback.getvalue())
+        self.assertIn("jump host", self.feedback.getvalue())
+        self.assertNotIn("gateway.test", json.dumps(result))
+
+    def test_changed_key_warning_fingerprint_and_offending_entry(self):
+        fingerprint = "SHA256:" + "j" * 43
+        warning = "@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @"
+        details = [warning, "The fingerprint for the ED25519 key sent by the remote host is",
+                   fingerprint + ".", "Offending RSA key in /etc/ssh/trusted keys:217",
+                   "Host key for [node.test]:2200 has changed and you have requested strict checking.",
+                   "Host key verification failed.", "secret-fixture-token",
+                   "Offending RSA key in /key\x1b[2Jsecret-fixture-token:4"]
+        result = self.remote("import sys\n" + f"for line in {details!r}: print(line, file=sys.stderr)\nsys.exit(255)\n")
+        self.assertEqual(result["status"], "ssh_host_key_changed")
+        shown = self.feedback.getvalue()
+        for required in ("IDENTIFICATION HAS CHANGED", fingerprint, "unverified", "/etc/ssh/trusted keys:217", "[node.test]:2200"):
+            self.assertIn(required, shown)
+        self.assertNotIn("secret-fixture-token", shown + json.dumps(result))
+        self.assertNotIn(fingerprint, json.dumps(result))
+
+    def test_interactive_host_key_revoked_uses_client_log_without_debug(self):
+        script = (
+            "import sys\n"
+            "assert 'BatchMode=no' in sys.argv and 'LogLevel=DEBUG1' not in sys.argv\n"
+            "with open(sys.argv[sys.argv.index('-E') + 1], 'w') as log:\n"
+            "    print('The RSA host key for node.test is marked as revoked.', file=log)\n"
+            "    print('Host key verification failed.', file=log)\n"
+            "sys.exit(255)\n"
+        )
+        self.args.interactive = True
+        with patch.object(inventory.subprocess, "Popen", wraps=subprocess.Popen) as launch:
+            result = self.remote(script)
+        self.assertIsNone(launch.call_args[1]["stderr"])
+        self.assertEqual(result["status"], "ssh_host_key_revoked")
+        self.assertIn("node.test", self.feedback.getvalue())
+        self.assertNotIn("node.test", json.dumps(result))
+
+    def test_generic_refusal_and_failed_revocation_check_are_not_revocation(self):
+        for detail in ("", "Error checking host key RSA in revoked keys file: Permission denied"):
+            result = self.remote(f"import sys\nprint({detail!r}, file=sys.stderr)\nprint('Host key verification failed.', file=sys.stderr)\nsys.exit(255)\n")
+            self.assertEqual(result["status"], "ssh_host_key_failed")
+            self.assertIn("jump host", self.feedback.getvalue())
+
+    def test_revocation_file_names_only_the_key_from_the_peer(self):
+        peer = "SHA256:" + "H" * 43
+        identity = "SHA256:" + "I" * 43
+        received = ("debug1: Offering public key: /home/user/id RSA " + identity + "\n"
+                    "Host key RSA " + peer + " revoked by file /etc/ssh/revoked_keys\n"
+                    "Host key verification failed.\n").encode()
+        status, details = inventory.ssh_host_key_issue(received)
+        self.assertEqual(status, "ssh_host_key_revoked")
+        self.assertTrue(any("unverified" in line and peer in line and "/etc/ssh/revoked_keys" in line for line in details))
+        self.assertFalse(any(identity in line for line in details))
+
+    def test_interactive_collection_still_runs_when_temp_storage_disallows_fifos(self):
+        self.args.interactive = True
+        self.args.ssh_debug = True
+        payload = inventory.FRAME + json.dumps({"schema": inventory.SCHEMA, "system": "fixture",
+                                                "status": "ok", "applications": {}})
+        script = ("import sys\n"
+                  "assert '-E' not in sys.argv and 'LogLevel=DEBUG1' not in sys.argv\n"
+                  "assert 'StrictHostKeyChecking=yes' in sys.argv and 'BatchMode=no' in sys.argv\n"
+                  f"print({payload!r})\n")
+        with patch.object(inventory.os, "mkfifo", side_effect=PermissionError):
+            result = self.remote(script)
+        self.assertEqual(result["status"], "ok")
+        self.assertIn("native SSH warning", self.feedback.getvalue())
+
     def test_startup_timeout_and_missing_remote_python_are_separate(self):
         self.args.host_timeout = 0.5
         result = self.remote("import time\ntime.sleep(10)\n")

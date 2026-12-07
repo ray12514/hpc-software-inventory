@@ -150,17 +150,34 @@ Look at **Collection** and the module discovery details. A failed command leaves
 ### If collection waits at “Collecting”
 
 1. **Check which machine is being inspected.** Run `check-config` above from the same checkout and gateway. If the file or ID cannot be found, correct the file path or use a key listed under `systems`. To inspect your current login session directly, run `python3 inventory.py local --system cluster-a --out reports/local-check`. Here `cluster-a` labels the report.
-2. **See why a manual login works but a fleet run fails.** The fleet run opens a remote command session with no remote terminal. By default SSH uses batch mode, which skips password and MFA prompts. From your gateway terminal, select one remote system and add `--interactive` if your normal login asks for a password, key passphrase or MFA. Add `--ssh-debug` to see more SSH diagnostics on the terminal.
+2. **Compare a manual login with the fleet connection.** The fleet run opens a remote command session with no remote terminal. By default SSH uses batch mode, which skips password and MFA prompts. From your gateway terminal, select one remote system and add `--interactive` if your normal login asks for a password, key passphrase or MFA. Add `--ssh-debug` to see which SSH settings and diagnostics apply to that run.
 
    ```bash
    python3 inventory.py fleet --systems systems.json --system cluster-b \
      --interactive --ssh-debug --out reports/cluster-b-ssh-test
    ```
 
-   Read the SSH exit code and client diagnostic lines on the terminal. The tool filters verbose SSH output and keeps it out of the inventory reports. `Permission denied` indicates an authentication failure. If you see `Authenticated to` followed by an error requesting a remote command, SSH accepted the login and the failure occurred later. For a host-key error, verify the fingerprint through the site's approved process. If the site requires a remote terminal for command execution, use local collection in section 3.
+   Read the SSH exit code and client diagnostic lines on the terminal. The tool filters verbose SSH output and keeps it out of the inventory reports. `Permission denied` indicates an authentication failure. If you see `Authenticated to` followed by an error requesting a remote command, SSH accepted the login and the failure occurred later. If the site requires a remote terminal for command execution, use local collection in section 3.
 3. **Use the last stage to narrow the wait.** A timeout before the remote Python start message can include SSH connection, authentication, shell startup or interpreter startup. If Python is visible only after your login profile runs, try `--login-shell` or set the host's `python` field to its absolute path. A timeout after the Python start message means collection began. If module discovery reports an unavailable module command, set `"module_init": "/path/to/site/modules-init.sh"` to the remote Bash initialization file. If a module operation runs slowly, try one ID with the default options before adding `--resolve` or `--spider`. The whole SSH session defaults to 300 seconds (`--host-timeout`), each module operation to 30 seconds (`--module-timeout`).
 
 For troubleshooting, share the last stage and completion status. Redact actual usernames, hostnames and private paths from any output you share.
+
+### If manual SSH works and fleet reports a host-key failure
+
+Host keys identify the server. OpenSSH performs this check before it authenticates your account or starts remote Python. Fleet runs the `ssh` executable on the gateway's `PATH` and requests `StrictHostKeyChecking=yes` for the destination, including with `--interactive`. A login shell can have an `ssh` alias or function that selects a different executable, configuration file, or jump host. A manual login that prompts for first-use trust can also behave differently. [OpenSSH host-key checking](https://man.openbsd.org/ssh_config#StrictHostKeyChecking)
+
+1. From **the same gateway shell and account** where manual SSH works, run `type -a ssh` and `python3 inventory.py check-config --interactive --systems systems.json --system cluster-b`. Compare the executable, destination spelling, host-key lookup name, known-hosts files and proxy settings. Enter your usual OpenSSH **host alias** in `systems.json` if your working command uses one. An alias and a full hostname can select different configuration even when they reach the same address. With a jump host, check the name in the terminal warning. The jump host can report the key failure while the destination reports only a closed connection.
+2. Run the printed **strict SSH test** from that shell. It runs the remote command `true`. An exit code of zero means that client accepted the server identity, authenticated and executed a command. If the test works, rerun the single-host inventory with `--interactive --ssh-debug` and compare the last stage.
+3. Interpret the reported reason before changing a trust record.
+
+   | Result | Next step |
+   | --- | --- |
+   | Unknown key | Check the lookup name and trust source. Obtain the expected host fingerprint or host CA from the remote site's published information or administrator. Use the site's normal enrollment procedure on the gateway, then retry. A fingerprint printed during a failed connection is the identity the peer presented. |
+   | Changed key | Keep the connection blocked. Give the site administrator the affected lookup name and the file and line OpenSSH reported, if available. Verify any rotation, host replacement or login pool change through that independent channel before updating a saved entry. |
+   | Revoked key | Leave the revocation in place and contact the administrator responsible for that server or jump host. |
+   | Generic verification failure | Retry one ID with `--interactive --ssh-debug`; check the reported lookup name, files and any jump-host warning against the working manual login. |
+
+You can search a particular known-hosts file locally with `ssh-keygen -F 'lookup-name' -f /path/to/known_hosts`. Use the exact lookup name that OpenSSH uses, including brackets and port when shown. This read-only search also works for hashed host entries. Keep its output on the gateway. [OpenSSH host lookup](https://man.openbsd.org/ssh-keygen#F)
 
 ## 3. If SSH between systems is restricted
 

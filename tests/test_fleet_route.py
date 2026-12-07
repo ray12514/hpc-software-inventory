@@ -20,7 +20,8 @@ class FleetRouteTest(unittest.TestCase):
                 patch.object(inventory.subprocess, "run", return_value=result) as get:
             route = inventory.fleet_route("login01", site or {"host": "cluster-alias"})
             command, options = get.call_args
-            self.assertEqual(command[0], ["ssh", "-G", (site or {}).get("host", "cluster-alias")])
+            self.assertEqual(command[0], ["ssh", "-G"] + inventory.ssh_options() +
+                             [(site or {}).get("host", "cluster-alias")])
             self.assertIsNotNone(options.get("timeout"))
         return route
 

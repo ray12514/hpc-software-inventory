@@ -836,37 +836,88 @@ def local_destination(host):
     return lookup.returncode == 0 and name == lookup.stdout.strip().lower().rstrip(".")
 
 
-def fleet_route(system, site):
+def ssh_options(interactive=False, debug=False):
+    options = ["-T", "-o", "ConnectTimeout=15", "-o", "StrictHostKeyChecking=yes",
+               "-o", "BatchMode=no" if interactive else "BatchMode=yes"]
+    if debug:
+        options += ["-o", "LogLevel=DEBUG1"]
+    return options
+
+
+def inspect_fleet_route(system, site, interactive=False, debug=False):
     transport = site.get("transport", "auto")
     if transport == "local":
-        return True, "local (current login, explicitly selected)"
+        return True, "local (current login, explicitly selected)", None
     destination, _ = ssh_settings(system, site)
+    client = shutil.which("ssh")
+    options = ssh_options(interactive, debug)
+    fields = {}
+    settings = {"client": os.path.abspath(client) if client else None, "destination": destination,
+                "options": options, "fields": fields}
     try:
-        run = subprocess.run(["ssh", "-G", destination], stdin=subprocess.DEVNULL,
+        run = subprocess.run(["ssh", "-G"] + options + [destination], stdin=subprocess.DEVNULL,
                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, universal_newlines=True,
                              errors="replace", timeout=3)
     except (OSError, subprocess.TimeoutExpired):
         run = None
-    fields = {}
     if run is not None and run.returncode == 0:
-        for line in run.stdout.splitlines():
+        for line in run.stdout.split("\n"):
             key, _, value = line.partition(" ")
-            if key in {"hostname", "user", "port", "proxyjump", "proxycommand"}:
-                fields[key] = value.strip()
+            if key in {"hostname", "user", "port", "hostkeyalias", "userknownhostsfile", "globalknownhostsfile"}:
+                # ssh -G can render a whole list on one line without quoting spaces inside paths.
+                fields[key] = value.rstrip("\r")
+            elif key in {"proxyjump", "proxycommand", "knownhostscommand"}:
+                fields[key] = bool(value.strip() and value.strip().lower() != "none")
     host, user, port = (fields.get(key, "") for key in ("hostname", "user", "port"))
     if (not re.fullmatch(r"[A-Za-z0-9_.:%\[\]-]+", host)
             or not re.fullmatch(r"[A-Za-z0-9_@.\\-]+", user) or not re.fullmatch(r"[0-9]+", port)):
-        return False, f"SSH destination {destination} (effective settings unavailable)"
+        settings["fields"] = {}
+        return False, f"SSH destination {destination} (effective settings unavailable)", settings
     effective = f"{destination} (HostName {host}, User {user}, Port {port})"
-    proxied = any(fields.get(key, "none").lower() != "none" for key in ("proxyjump", "proxycommand"))
+    proxied = fields.get("proxyjump") or fields.get("proxycommand")
     if transport == "auto" and port == "22" and not proxied:
         try:
             import pwd
             if user == pwd.getpwuid(os.geteuid()).pw_name and local_destination(host):
-                return True, f"local via {effective}"
+                return True, f"local via {effective}", settings
         except (ImportError, KeyError, OSError):
             pass
-    return False, f"SSH destination {effective}"
+    return False, f"SSH destination {effective}", settings
+
+
+def fleet_route(system, site):
+    local, route, _ = inspect_fleet_route(system, site)
+    return local, route
+
+
+def print_ssh_settings(settings, local, stream):
+    if settings:
+        print("  SSH client (PATH): " + terminal_text(settings["client"], "not found"), file=stream)
+    if local:
+        print("  Local collection uses the current login. No SSH host key is checked.", file=stream)
+        return
+    client = settings["client"]
+    fields = settings["fields"]
+    print("  Collector SSH options: " + " ".join(settings["options"]), file=stream)
+    alias = fields.get("hostkeyalias")
+    host = fields.get("hostname")
+    port = fields.get("port", "")
+    if host and port.isdigit():
+        host = host.strip("[]")
+        lookup = alias or (host if port == "22" else f"[{host}]:{port}")
+        print("  HostKeyAlias: " + terminal_text(alias, "unset"), file=stream)
+        print("  Primary known_hosts lookup name: " + (lookup if lookup.isprintable() else "unavailable"), file=stream)
+        for key, label in (("userknownhostsfile", "UserKnownHostsFile"), ("globalknownhostsfile", "GlobalKnownHostsFile")):
+            value = fields.get(key, "")
+            print(f"  {label}: " + (value if value and value.isprintable() else "unavailable from ssh -G"), file=stream)
+        for key, label in (("proxyjump", "ProxyJump"), ("proxycommand", "ProxyCommand"), ("knownhostscommand", "KnownHostsCommand")):
+            if fields.get(key):
+                print(f"  {label}: configured", file=stream)
+    else:
+        print("  Effective host-key settings unavailable from ssh -G.", file=stream)
+    if client and client.isprintable():
+        command = [client] + ssh_options(interactive=True) + [settings["destination"], "true"]
+        print("  Strict SSH test: " + " ".join(shlex.quote(token) for token in command), file=stream)
 
 
 def ssh_settings(system, site):
@@ -927,7 +978,10 @@ SSH_HINTS = {
     "ssh_startup_timeout": "Remote Python did not signal startup. Check the SSH alias, login, and configured Python.",
     "remote_collection_timeout": "Remote Python started. Check the last reported stage or increase --host-timeout.",
     "ssh_authentication_failed": "SSH authentication failed. For a password or MFA prompt, run --interactive from a terminal.",
-    "ssh_host_key_failed": "SSH host-key verification failed. Verify the fingerprint through your site's trusted procedure.",
+    "ssh_host_key_unknown": "OpenSSH found no trusted key for the reported lookup name. Confirm the name and port of the destination or jump host, then obtain the verified host key or host CA from your site administrator.",
+    "ssh_host_key_changed": "The presented key conflicts with trusted host information. Stop and ask your site administrator to confirm the destination or jump host and any key rotation through an independent channel before changing a trusted entry.",
+    "ssh_host_key_revoked": "OpenSSH reported a revoked host key. Leave the revocation in place and contact site security about the destination or jump host before reconnecting.",
+    "ssh_host_key_failed": "OpenSSH refused host-key verification. Check the destination and each jump host against your site's trusted host records. Use --ssh-debug for any additional client diagnostics.",
     "ssh_dns_failed": "SSH could not resolve a hostname. Check the displayed destination and any configured jump host.",
     "ssh_connection_failed": "The SSH connection failed. Check the displayed destination, port, network and any required gateway.",
     "remote_python_unavailable": "Set python in systems.json to a working Python 3.6+ executable, or use --login-shell if the site adds Python to PATH during login.",
@@ -978,16 +1032,76 @@ SSH_DEBUG_LINES = (
 )
 
 
-def print_ssh_diagnostics(code, diagnostics, debug):
-    if code == 0 and not debug:
-        return
-    lines = []
-    for raw in diagnostics.split(b"\n"):
+def ssh_diagnostic_lines(diagnostics):
+    for raw in diagnostics[-16384:].split(b"\n"):
         try:
             line = raw.rstrip(b"\r").decode("ascii")
         except UnicodeDecodeError:
-            continue
-        if not line or len(line) > 512 or not line.isprintable():
+            line = ""
+        yield line if len(line) <= 512 and line.isprintable() else ""
+
+
+SSH_KEY_KIND = r"(?:RSA|DSA|ECDSA(?:-SK)?|ED25519(?:-SK)?|XMSS|MLDSA44-ED25519|MLDSA87-P384)(?:-CERT)?"
+SSH_KEY_FINGERPRINT = r"(?:SHA256:[A-Za-z0-9+/]{43}=?|MD5:(?:[0-9a-f]{2}:){15}[0-9a-f]{2})"
+SSH_KEY_FILE = r"(?:/|~/)[A-Za-z0-9 @._/+%~-]{1,240}"
+SSH_HOST_KEY_ERRORS = (
+    ("ssh_host_key_revoked", r"The " + SSH_KEY_KIND + " host key for " + SSH_NODE + r" is marked as revoked\."),
+    ("ssh_host_key_revoked", SSH_KEY_KIND + " host key for " + SSH_NODE + r" was revoked and you have requested strict checking\."),
+    ("ssh_host_key_changed", "Host key for " + SSH_NODE + r" has changed and you have requested strict checking\."),
+    ("ssh_host_key_changed", r"The " + SSH_KEY_KIND + " host key for " + SSH_NODE + " has changed,"),
+    ("ssh_host_key_changed", "Warning: the " + SSH_KEY_KIND + " host key for '" + SSH_NODE +
+     "' differs from the key for the IP address '" + SSH_NODE + "'"),
+    ("ssh_host_key_unknown", "No " + SSH_KEY_KIND + " host key is known for " + SSH_NODE + r" and you have requested strict checking\."),
+    ("ssh_host_key_failed", r"Host key verification failed\.?"),
+)
+
+
+def ssh_host_key_issue(diagnostics):
+    """Recognize OpenSSH's explicit refusals and the fields that explain them."""
+    statuses, details = set(), []
+    prior_algorithm = None
+    for line in ssh_diagnostic_lines(diagnostics):
+        status, detail = None, None
+        for kind, pattern in SSH_HOST_KEY_ERRORS:
+            if re.fullmatch(pattern, line, re.I):
+                status, detail = kind, line
+                break
+        warning = re.fullmatch(r"@+ *(WARNING: (?:REMOTE HOST IDENTIFICATION HAS CHANGED|"
+                               r"POSSIBLE DNS SPOOFING DETECTED|REVOKED HOST KEY DETECTED)!) *@+", line)
+        if warning:
+            status = "ssh_host_key_revoked" if "REVOKED" in line else "ssh_host_key_changed"
+            detail = warning.group(1)
+        offending = re.fullmatch(r"Offending (?:" + SSH_KEY_KIND + r" key|key for IP) in " + SSH_KEY_FILE + r":\d{1,9}", line)
+        if offending:
+            status, detail = "ssh_host_key_changed", line
+        revoked = re.fullmatch("Host key (" + SSH_KEY_KIND + ") (" + SSH_KEY_FINGERPRINT + ") revoked by file (" + SSH_KEY_FILE + ")", line, re.I)
+        offered = re.fullmatch(r"debug1: Server host key: ((?:ssh-|ecdsa-|sk-|mldsa)[A-Za-z0-9.@_-]{1,72}) ("
+                               + SSH_KEY_FINGERPRINT + ")", line, re.I)
+        if revoked:
+            status = "ssh_host_key_revoked"
+            detail = "Peer key (unverified): {} {}. OpenSSH revocation file: {}".format(*revoked.groups())
+        elif offered:
+            detail = "Peer key (unverified): {} {}".format(*offered.groups())
+        elif prior_algorithm and re.fullmatch(SSH_KEY_FINGERPRINT + r"\.?", line, re.I):
+            detail = "Peer key (unverified): " + prior_algorithm + " " + line.rstrip(".")
+        header = re.fullmatch("The fingerprint for the (" + SSH_KEY_KIND + ") key sent by the remote host is", line, re.I)
+        prior_algorithm = header.group(1) if header else None
+        if status:
+            statuses.add(status)
+        if detail and detail not in details:
+            details.append(detail)
+    for status in ("ssh_host_key_revoked", "ssh_host_key_changed", "ssh_host_key_unknown", "ssh_host_key_failed"):
+        if status in statuses:
+            return status, details[:12]
+    return "", []
+
+
+def print_ssh_diagnostics(code, diagnostics, debug, host_key_details=()):
+    if code == 0 and not debug:
+        return
+    lines = []
+    for line in ssh_diagnostic_lines(diagnostics):
+        if not line or line in host_key_details:
             continue
         if not any(re.fullmatch(pattern, line, re.I) for pattern in SSH_ERROR_LINES):
             if not debug:
@@ -1008,23 +1122,31 @@ def print_ssh_diagnostics(code, diagnostics, debug):
         print("  SSH debug (" + ending + ", filtered client diagnostics)", file=sys.stderr)
         for line in lines[-12:]:
             print("    " + line, file=sys.stderr)
-        if not lines:
+        if not lines and not host_key_details:
             print("    No recognized SSH diagnostic in the last 16 KiB.", file=sys.stderr)
+    elif host_key_details:
+        print("  SSH (" + ending + ")", file=sys.stderr)
     elif lines:
         print("  SSH (" + ending + ")  " + lines[-1], file=sys.stderr)
     else:
         print("  SSH (" + ending + "). Use --ssh-debug for filtered client diagnostics.", file=sys.stderr)
+    for line in host_key_details:
+        print("    " + line, file=sys.stderr)
 
 
-def ssh_failure_status(code, diagnostics, stage):
+def ssh_failure_status(code, diagnostics, stage, host_key_status=None):
     if code is None:
         return "remote_collection_timeout" if stage else "ssh_startup_timeout"
     if code == 86 and stage in ("", "started"):
         return "remote_python_unsupported"
     if code == 255:
+        if not stage:
+            if host_key_status is None:
+                host_key_status, _ = ssh_host_key_issue(diagnostics)
+            if host_key_status:
+                return host_key_status
         diagnostics = diagnostics.lower()
         for status, fragments in (
-            ("ssh_host_key_failed", (b"host key verification failed", b"remote host identification has changed")),
             ("ssh_authentication_failed", (b"permission denied (", b"permission denied, please try again",
                                            b"authentication failed", b"too many authentication failures")),
             ("ssh_dns_failed", (b"could not resolve hostname",)),
@@ -1040,17 +1162,24 @@ def ssh_failure_status(code, diagnostics, stage):
 
 
 @contextlib.contextmanager
-def interactive_debug_channel(enabled):
+def interactive_log_channel(enabled):
     if not enabled:
         yield None, None
         return
     # OpenSSH -E writes its own log into the FIFO. Native MFA instructions
     # and external authentication helpers retain the terminal on stderr.
-    with tempfile.TemporaryDirectory(prefix="inventory-ssh-") as directory:
-        path = os.path.join(directory, "client-log")
-        os.mkfifo(path, 0o600)
-        with os.fdopen(os.open(path, os.O_RDWR | os.O_NONBLOCK), "rb", buffering=0) as stream:
-            yield path, stream
+    with contextlib.ExitStack() as resources:
+        try:
+            directory = resources.enter_context(tempfile.TemporaryDirectory(prefix="inventory-ssh-"))
+            path = os.path.join(directory, "client-log")
+            os.mkfifo(path, 0o600)
+            stream = resources.enter_context(os.fdopen(os.open(path, os.O_RDWR | os.O_NONBLOCK), "rb", buffering=0))
+        except OSError:
+            print("  SSH diagnostic capture is unavailable. Read the native SSH warning on this terminal.",
+                  file=sys.stderr, flush=True)
+            yield None, None
+            return
+        yield path, stream
 
 
 def stream_ssh(ssh, interactive, timeout, module_names, log_pipe=None):
@@ -1159,26 +1288,23 @@ def remote(system, site, applications, args):
     config = {"system": system, "applications": applications, "module_init": site.get("module_init", ""),
               "resolve": args.resolve, "spider": args.spider, "timeout": args.module_timeout}
     command = remote_probe_command(config, python if "python" in site else None, getattr(args, "login_shell", False))
-    ssh = ["ssh", "-T", "-o", "ConnectTimeout=15", "-o", "StrictHostKeyChecking=yes"]
-    ssh += ["-o", "BatchMode=no" if args.interactive else "BatchMode=yes"]
     debug = getattr(args, "ssh_debug", False)
-    if debug:
-        ssh += ["-o", "LogLevel=DEBUG1"]
-    ssh += [host, command]
-
     print("  Waiting for SSH login and remote Python startup", file=sys.stderr, flush=True)
     module_names = {name.casefold() for app in applications.values() for name in app["module_names"]}
     try:
-        with interactive_debug_channel(debug and args.interactive) as (log_path, log_pipe):
+        with interactive_log_channel(args.interactive) as (log_path, log_pipe):
+            debug = debug and (not args.interactive or log_path is not None)
+            ssh = ["ssh"] + ssh_options(args.interactive, debug) + [host, command]
             if log_path is not None:
                 ssh[1:1] = ["-E", log_path]
             code, frames, diagnostics, stage = stream_ssh(ssh, args.interactive, args.host_timeout, module_names, log_pipe)
     except OSError:
         status = "ssh_unavailable"
     else:
-        print_ssh_diagnostics(code, diagnostics, debug)
+        host_key_status, host_key_details = ssh_host_key_issue(diagnostics) if code == 255 and not stage else ("", [])
+        print_ssh_diagnostics(code, diagnostics, debug, host_key_details)
         if code != 0:
-            status = ssh_failure_status(code, diagnostics, stage)
+            status = ssh_failure_status(code, diagnostics, stage, host_key_status)
         else:
             try:
                 result = json.loads(frames[0]) if len(frames) == 1 else None
@@ -1925,6 +2051,7 @@ def parser():
     q = sub.add_parser("check-config", help="validate the selected fleet entries offline and show the effective SSH settings")
     q.add_argument("--systems", default=str(HERE / "systems.json"), help="path to the private JSON file")
     q.add_argument("--system", action="append", help="system ID from that file; repeat as needed")
+    q.add_argument("--interactive", action="store_true", help="inspect the options used by fleet --interactive")
     return p
 
 
@@ -1946,11 +2073,13 @@ def main():
     args = parser().parse_args()
     try:
         if args.command == "check-config":
+            print("Offline configuration check. No SSH session is opened or server key verified.")
             print(f"Systems file: {Path(args.systems).resolve()}")
             for system, site in fleet_targets(args.systems, args.system):
-                local, route = fleet_route(system, site)
+                local, route, settings = inspect_fleet_route(system, site, args.interactive)
                 python = sys.executable if local else site.get("python", "auto (selected on the remote host)")
                 print(f"{system}  {route}  Python: {python}")
+                print_ssh_settings(settings, local, sys.stdout)
             return 0
         if args.command == "diff":
             changes = diff(load_snapshots([args.before]), load_snapshots([args.after]))
@@ -1969,8 +2098,10 @@ def main():
             snaps = []
             print(f"Systems file: {Path(args.systems).resolve()}", file=sys.stderr, flush=True)
             for system, site in fleet_targets(args.systems, args.system):
-                local, route = fleet_route(system, site)
+                local, route, settings = inspect_fleet_route(system, site, args.interactive, args.ssh_debug)
                 print(f"Collecting {system}... {route}", file=sys.stderr, flush=True)
+                if args.ssh_debug:
+                    print_ssh_settings(settings, local, sys.stderr)
                 if local:
                     snapshot = collect(system, apps, site.get("module_init"), args.resolve, args.spider, args.module_timeout)
                     snapshot["transport"] = "local"
