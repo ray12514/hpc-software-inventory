@@ -139,6 +139,69 @@ EOF
         after = self.collect()
         self.assertIn("product_metadata", inv.diff([before], [after])[0]["changed_fields"])
 
+    def test_advisory_paths_stay_bound_to_collected_module_and_installation(self):
+        middle = self.root / "supported"
+        middle.symlink_to(self.mat.relative_to(self.root))
+        self.current.unlink()
+        self.current.symlink_to(middle.name)
+        library = self.mat / "toolbox/simulink/blocks/library/simulink.slx"
+        library.parent.mkdir(parents=True)
+        physical = self.mat / "library-data.slx"
+        with zipfile.ZipFile(str(physical), "w") as archive:
+            for entry in ("[Content_Types].xml", "simulink/blockdiagram.xml"):
+                archive.writestr(entry, "<fixture/>")
+        library.symlink_to(os.path.relpath(str(physical), str(library.parent)))
+        before = self.collect(resolve=True)
+        # Rerender on a gateway after the site alias already points elsewhere.
+        self.current.unlink()
+        self.current.symlink_to(self.new_mat)
+        decisions = {row["module"]: row["security_findings"] for row in inv.rows([before], self.apps)}
+        finding, = decisions["MATLAB/stable"]
+        self.assertEqual(finding["status"], "affected")
+        self.assertEqual(finding["install_root"], str(self.mat.resolve()))
+        paths = {info["path"]: info for info in finding["path_evidence"]}
+        hops = paths[str(self.current)]["symlink_chain"]
+        self.assertIn({"path": str(self.root.resolve() / self.current.name), "target": middle.name}, hops)
+        self.assertIn({"path": str(self.root.resolve() / middle.name), "target": str(self.mat.relative_to(self.root))}, hops)
+        self.assertIn(str(self.tree / "MATLAB/stable.lua"), paths)
+        self.assertNotIn(str(self.other / "MATLAB/R2025b.lua"), paths)
+        self.assertEqual(finding["component_evidence"]["realpath"], str(physical.resolve()))
+        self.assertEqual(finding["component_evidence"]["status"], "verified")
+
+    def test_changing_an_intermediate_link_is_compared_only_when_captured(self):
+        first, second = self.root / "first", self.root / "second"
+        first.symlink_to(second.name)
+        second.symlink_to(self.mat)
+        self.current.unlink()
+        self.current.symlink_to(first.name)
+        before = self.collect()
+        first.unlink()
+        first.symlink_to(self.mat)
+        after = self.collect()
+        changed = next(c for c in inv.diff([before], [after]) if c["module"] == "MATLAB/R2025b")
+        self.assertIn("install_roots", changed["changed_fields"])
+        self.assertEqual(before["applications"]["matlab"]["records"][0]["install_roots"][0]["realpath"],
+                         after["applications"]["matlab"]["records"][0]["install_roots"][0]["realpath"])
+        before.pop("symlink_traces_collected")
+        legacy = next(c for c in inv.diff([before], [after]) if c["module"] == "MATLAB/R2025b")
+        self.assertEqual(legacy["status"], "no_observed_change")
+
+    def test_broken_launcher_in_advertised_path_is_review_evidence(self):
+        location = self.root / "commands"
+        location.mkdir()
+        launcher = location / "matlab"
+        launcher.symlink_to("../retired/bin/matlab")
+        self.init.write_text(self.init.read_text().replace(str(self.current / "bin"), str(location))
+                             .replace('setenv("MATLAB_ROOT","' + str(self.current) + '")', ""))
+        snap = self.collect()
+        finding, = next(inv.rows([snap], self.apps))["security_findings"]
+        self.assertEqual(finding["status"], "review_required")
+        self.assertNotIn("install_root", finding)
+        info, = (p for p in finding["path_evidence"] if p["path"] == str(launcher))
+        self.assertEqual(info["symlink_trace_error"], "dangling")
+        self.assertEqual(info["symlink_chain"][-1]["target"], "../retired/bin/matlab")
+        self.assertFalse(info["realpath"])
+
     def test_base_update_requires_explicit_product_metadata(self):
         root = "<release>R2025b</release><version>25.2.0.123</version>"
         for description, expected in (("<description/>", 0), ("", None),

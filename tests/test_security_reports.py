@@ -65,3 +65,58 @@ class SecurityReportsTest(unittest.TestCase):
         self.rows = [{"system": "pilot", "application": "matlab", "status": "not_visible"}]
         for report in self.render():
             self.assertIn("No module evidence assessed", report)
+
+    def test_filesystem_evidence_identifies_observed_and_canonical_paths_and_immediate_targets(self):
+        link = {"path": "/apps/MATLAB/stable", "target": "R2025b"}
+        second = {"path": "/modules/matlab/default", "target": "../common/matlab"}
+        root = "/apps/MATLAB/R2025b"
+        marker = "/toolbox/simulink/blocks/library/simulink.slx"
+        finding = {"id": "CVE-2026-105043", "status": "affected", "action": "Upgrade the release",
+                   "source": "https://vendor.example/advisory", "component": "simulink", "install_root": root,
+                   "component_evidence": {"path": link["path"] + marker, "realpath": root + marker,
+                                          "status": "verified", "symlink_chain": [link]},
+                   "path_evidence": [{"kind": "Installation root", "path": link["path"], "realpath": root,
+                                      "symlink_chain": [link]},
+                                     {"kind": "Modulefile", "path": second["path"], "realpath": "/modules/common/matlab",
+                                      "symlink_chain": [second]}]}
+        self.add_module("matlab/stable", "affected", [finding])
+        terminal, browser, markdown = self.render()
+        for report in (terminal, markdown):
+            for value in ("Confirmed install root", "Observed Simulink library", "Canonical Simulink library",
+                          "Verified", link["path"] + marker, root + marker, "Modulefile (observed)",
+                          second["path"] + " -> " + second["target"]):
+                self.assertIn(value, report)
+            self.assertEqual(report.count(link["path"] + " -> " + link["target"]), 1)
+        self.assertIn("/modules/matlab/default -&gt; ../common/matlab", browser)
+        self.assertIn("Filesystem evidence for", markdown)
+        self.assertIn("pilot", markdown.split("Filesystem evidence for")[1].splitlines()[0])
+        self.assertIn("CVE-2026-105043", markdown.split("Filesystem evidence for")[1].splitlines()[0])
+
+    def test_review_and_legacy_findings_preserve_their_uncertainty(self):
+        finding = {"id": "ADV-1", "status": "review_required", "action": "Check component", "component": "simulink",
+                   "source": "https://vendor.example/advisory",
+                   "component_evidence": {"status": "outside_root", "reason": "The target is outside the install root.",
+                                          "path": "/apps/matlab/simulink.slx", "realpath": "/outside/evidence.slx",
+                                          "symlink_chain": [{"path": "/apps/matlab/simulink.slx", "target": "../foreign"}]},
+                   "path_evidence": [{"kind": "MATLAB executable", "path": "/apps/bin/matlab",
+                                      "realpath": "/apps/matlab/bin/matlab", "symlink_trace_status": "not_collected"}]}
+        self.add_module("matlab/candidate", "review_required", [finding])
+        self.add_module("matlab/legacy", "review_required", [
+            {"id": "ADV-2", "status": "review_required", "action": "Verify", "source": "", "component": "simulink"}])
+        for report in self.render():
+            self.assertIn("Review required (outside root)", report)
+            self.assertIn("Canonical library target (unverified)", report)
+            self.assertIn("Recollect to capture the library path", report)
+            self.assertIn("incomplete link history", report)
+            self.assertNotIn("Confirmed install root", report)
+
+    def test_paths_are_rendered_as_inert_evidence(self):
+        path = "/apps/`name`/[x](javascript:alert)/<script>bad</script>\nextra"
+        self.add_module("matlab/inert", "review_required", [
+            {"id": "ADV-1", "source": "", "action": "Verify", "status": "review_required",
+             "component_evidence": {"status": "dangling", "path": path}}])
+        terminal, browser, markdown = self.render()
+        self.assertNotIn("<script>bad</script>", browser)
+        self.assertIn("&lt;script&gt;", browser)
+        self.assertIn("`` /apps/`name`/[x](javascript:alert)/<script>bad</script>?extra ``", markdown)
+        self.assertNotIn("\nextra", terminal)

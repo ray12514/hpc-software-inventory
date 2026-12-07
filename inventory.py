@@ -4,6 +4,7 @@ import argparse
 import contextlib
 import csv
 import datetime as dt
+import errno
 import hashlib
 import html
 import ipaddress
@@ -15,6 +16,7 @@ import selectors
 import shlex
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -143,24 +145,78 @@ def parse_avail(output, aliases=None):
     return entries
 
 
-def file_info(path):
+def trace_path(path, result):
+    """Resolve just this POSIX path and record the links actually traversed, in order."""
+    chain = result["symlink_chain"]
+    steps = 0
+
+    def walk(directory, spelling, active):
+        nonlocal steps
+        location = "/" if os.path.isabs(spelling) else directory
+        info = None  # The initial location and an already reached directory's parent are directories.
+        parts = spelling.split("/")
+        for index, part in enumerate(parts):
+            steps += 1
+            if steps > 1024:
+                raise OSError(errno.ENAMETOOLONG, "Path trace limit reached")
+            if info is not None and not stat.S_ISDIR(info.st_mode):
+                raise NotADirectoryError(errno.ENOTDIR, "Cannot descend through a file")
+            if not part or part == ".":
+                continue
+            if part == "..":
+                location = os.path.dirname(location)
+                info = None
+                continue
+            candidate = os.path.join(location, part)
+            info = os.lstat(candidate)
+            if not stat.S_ISLNK(info.st_mode):
+                location = candidate
+                continue
+            leaf = not active and index == len(parts) - 1
+            if leaf:
+                result["is_symlink"] = True
+            if candidate in active:
+                raise OSError(errno.ELOOP, "Link points back into its own expansion")
+            if len(chain) >= 40:
+                raise OSError(errno.ENAMETOOLONG, "Symlink hop limit reached")
+            target = os.readlink(candidate)
+            chain.append({"path": candidate, "target": target})
+            if leaf:
+                result["link_target"] = target
+            try:
+                location, info = walk(location, target, active | {candidate})
+            except FileNotFoundError:
+                result["symlink_trace_error"] = "dangling"
+                raise
+        return location, info
+
+    return walk("/" if os.path.isabs(path) else os.getcwd(), path, set())
+
+
+def file_info(path, hash_contents=True):
     if not path:
         return {}
     path = str(path)
-    result = {"path": path, "realpath": os.path.realpath(path), "is_symlink": os.path.islink(path)}
-    if result["is_symlink"]:
-        try:
-            result["link_target"] = os.readlink(path)
-        except OSError:
-            pass
+    result = {"path": path, "realpath": "", "is_symlink": False, "symlink_chain": []}
     try:
-        stat = os.stat(path)
-        result.update(size=stat.st_size, mtime_ns=stat.st_mtime_ns)
-        if os.path.isfile(path) and stat.st_size <= MAX_FILE:
+        resolved, endpoint = trace_path(path, result)
+        info = os.stat(path)
+        if not os.path.samestat(info, endpoint or os.stat(resolved)):
+            result["symlink_trace_error"] = "changed"
+            raise OSError("Path changed during collection")
+    except OSError as exc:
+        reasons = {errno.ENOENT: "missing", errno.ELOOP: "loop", errno.ENOTDIR: "not_directory",
+                   errno.EACCES: "permission_denied", errno.EPERM: "permission_denied", errno.ENAMETOOLONG: "limit"}
+        result.setdefault("symlink_trace_error", reasons.get(exc.errno, "unavailable"))
+        result.update(symlink_trace_status="incomplete", unreadable=True)
+        return result
+    result.update(realpath=resolved, symlink_trace_status="complete", size=info.st_size, mtime_ns=info.st_mtime_ns)
+    if hash_contents and stat.S_ISREG(info.st_mode) and info.st_size <= MAX_FILE:
+        try:
             with open(path, "rb") as f:
                 result["sha256"] = hashlib.sha256(f.read(MAX_FILE + 1)).hexdigest()
-    except OSError:
-        result["unreadable"] = True
+        except OSError:
+            result["unreadable"] = True
     return result
 
 
@@ -210,13 +266,19 @@ def listed_files(entry):
 
 
 def executables_at(dirs, names):
-    found = []
-    for directory in dirs:
+    found, unresolved = [], []
+    for directory in dict.fromkeys(dirs):
         for name in names:
             path = os.path.join(directory, name)
             if os.path.isfile(path) and os.access(path, os.X_OK):
                 found.append(dict(file_info(path), executable=name, evidence="module_show_path"))
-    return found
+            else:
+                info = file_info(path, hash_contents=False)
+                if info["symlink_chain"] and info.get("symlink_trace_error") in (
+                    "dangling", "loop", "limit", "permission_denied", "not_directory", "changed"
+                ):
+                    unresolved.append(dict(info, executable=name))
+    return found, unresolved
 
 
 def resolve_module(name, app, init, timeout):
@@ -274,52 +336,109 @@ def release_key(value, scheme):
     return None
 
 
-def simulink_component_state(root, metadata_file):
-    """Look for the standard block library in the installation that supplied the release."""
+SIMULINK_LIBRARY = Path("toolbox/simulink/blocks/library/simulink.slx")
+
+
+@contextlib.contextmanager
+def open_observed_regular(info):
+    """Bind a read to the observed path and a stable, regular file descriptor."""
+    path = info["realpath"]
+    endpoint = os.lstat(path)
+    if not stat.S_ISREG(endpoint.st_mode):
+        raise ValueError("Expected a regular file.")
+    if os.path.realpath(path) != path:
+        raise OSError("Physical path changed during collection.")
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        current = os.fstat(fd)
+        if (not stat.S_ISREG(current.st_mode) or not os.path.samestat(endpoint, current)
+                or current.st_size != info["size"] or current.st_mtime_ns != info["mtime_ns"]
+                or os.path.realpath(info["path"]) != path or os.path.realpath(path) != path
+                or not os.path.samestat(current, os.stat(info["path"]))):
+            raise OSError("File changed during collection.")
+        yield stream
+
+
+def simulink_component_evidence(root, physical_root):
+    """Inspect only the standard library's SLX directory, without loading a model."""
     import zipfile
 
-    try:
-        root = Path(root).resolve(strict=True)
-        if root not in Path(metadata_file).parents:
-            return "unknown"
-        marker = (root / "toolbox/simulink/blocks/library/simulink.slx").resolve(strict=True)
-        if root not in marker.parents or not marker.is_file() or marker.stat().st_size > MAX_FILE:
-            return "unknown"
-        # Inspect the SLX directory only. Do not extract files or load the model.
-        with zipfile.ZipFile(str(marker)) as archive:
-            if all(archive.getinfo(name).file_size > 0
-                   for name in ("[Content_Types].xml", "simulink/blockdiagram.xml")):
-                return "present"
-    except (OSError, RuntimeError, ValueError, KeyError, zipfile.BadZipFile):
-        pass
-    return "unknown"
-
-
-def matlab_metadata_candidates(roots):
-    candidates, seen = [], set()
-    for root in roots:
-        path = Path(root) / "VersionInfo.xml"
-        canonical = os.path.realpath(path)
-        if canonical in seen:
-            continue
-        seen.add(canonical)
+    marker = file_info(Path(root) / SIMULINK_LIBRARY, hash_contents=False)
+    evidence = {key: marker[key] for key in ("path", "realpath", "symlink_chain", "symlink_trace_status")}
+    target = Path(marker["realpath"])
+    if marker.get("unreadable"):
+        problems = {"missing": ("missing", "The standard library path was missing."),
+                    "dangling": ("dangling", "A link target in the library path was missing."),
+                    "loop": ("symlink_loop", "The library path contained a symlink loop."),
+                    "not_directory": ("invalid", "A parent of the library was not a directory.")}
+        error = marker["symlink_trace_error"]
+        status, reason = problems.get(error, ("unreadable", "The library path could not be resolved."))
+        evidence["symlink_trace_error"] = error
+    elif physical_root not in target.parents:
+        status, reason = "outside_root", "The library path resolved outside this installation."
+    elif target != physical_root / SIMULINK_LIBRARY and any(
+            os.path.lexists(str(parent / "VersionInfo.xml")) for parent in target.parents if physical_root in parent.parents):
+        status, reason = "invalid", "The library link led into a nested directory with separate release metadata."
+    elif marker["size"] > MAX_FILE:
+        status, reason = "too_large", "The library exceeded the collector's inspection size limit."
+    else:
         try:
-            if not path.is_file() or path.stat().st_size > MAX_FILE:
+            with open_observed_regular(marker) as stream, zipfile.ZipFile(stream) as archive:
+                if not all(archive.getinfo(name).file_size > 0
+                           for name in ("[Content_Types].xml", "simulink/blockdiagram.xml")):
+                    raise ValueError("Empty SLX entry.")
+            status, reason = "verified", "The standard library contained the expected SLX package entries."
+        except (ValueError, KeyError, zipfile.BadZipFile):
+            status, reason = "invalid", "The target was not a regular SLX file with the expected package entries."
+        except OSError:
+            status, reason = "unreadable", "The library could not be read or changed during collection."
+    evidence.update(status=status, reason=reason)
+    return evidence
+
+
+def matlab_metadata_candidates(roots, unresolved=None):
+    candidates, seen = [], set()
+    for root in dict.fromkeys(roots):
+        path = Path(root) / "VersionInfo.xml"
+        file = file_info(path, hash_contents=False)
+        if file.get("unreadable"):
+            if unresolved is not None:
+                unresolved.append(dict(file, validation_status=file["symlink_trace_error"]))
+            continue
+        if file["size"] > MAX_FILE:
+            if unresolved is not None:
+                unresolved.append(dict(file, validation_status="too_large"))
+            continue
+        try:
+            physical_root = Path(root).resolve(strict=True)
+            canonical = Path(file["realpath"])
+            if physical_root == Path(physical_root.anchor) or canonical.parent != physical_root:
+                if unresolved is not None:
+                    unresolved.append(dict(file, validation_status="outside_install_directory"))
                 continue
-            raw = path.read_bytes()
-            if b"<!DOCTYPE" in raw.upper() or b"<!ENTITY" in raw.upper():
+            if (physical_root, canonical) in seen:
                 continue
+            with open_observed_regular(file) as stream:
+                raw = stream.read(MAX_FILE + 1)
+            if len(raw) != file["size"] or b"<!DOCTYPE" in raw.upper() or b"<!ENTITY" in raw.upper():
+                raise ValueError("Invalid or changed release metadata.")
             doc = ET.fromstring(raw)
             data = {e.tag.split("}")[-1].lower(): (e.text or "").strip() for e in doc.iter()}
             release = data.get("release")
-            if release:
-                candidates.append({"release": release, "version": data.get("version"),
-                                   "description": (data.get("description") or "")[:200],
-                                   "general_release": data.get("description") in ("", "General Release")
-                                   and bool(re.fullmatch(r"\d+(?:\.\d+){3}", data.get("version", ""))),
-                                   "components": {"simulink": simulink_component_state(root, canonical)},
-                                   "file": file_info(path)})
-        except (OSError, ET.ParseError):
+            if not release:
+                raise ValueError("Missing release.")
+            seen.add((physical_root, canonical))
+            file["sha256"] = hashlib.sha256(raw).hexdigest()
+            marker = simulink_component_evidence(root, physical_root)
+            candidates.append({"release": release, "version": data.get("version"),
+                               "description": (data.get("description") or "")[:200],
+                               "general_release": data.get("description") in ("", "General Release")
+                               and bool(re.fullmatch(r"\d+(?:\.\d+){3}", data.get("version", ""))),
+                               "components": {"simulink": "present" if marker["status"] == "verified" else "unknown"},
+                               "component_evidence": {"simulink": marker}, "file": file})
+        except (OSError, RuntimeError, ValueError, LookupError, ET.ParseError):
+            if unresolved is not None:
+                unresolved.append(dict(file, validation_status="unusable_metadata"))
             continue
     return candidates
 
@@ -327,7 +446,8 @@ def matlab_metadata_candidates(roots):
 def collect(system, applications, module_init="", resolve=False, spider=False, timeout=30,
             progress=None):
     result = {"schema": SCHEMA, "system": system, "platform": sys.platform, "collected_at": now(), "status": "ok",
-              "scope": "current module environment", "resolution_enabled": resolve, "applications": {}}
+              "scope": "current module environment", "resolution_enabled": resolve, "symlink_traces_collected": True,
+              "applications": {}}
     if progress:
         progress("avail")
     status, output = module_call(["-t", "avail"], module_init, timeout)
@@ -385,8 +505,10 @@ def collect(system, applications, module_init="", resolve=False, spider=False, t
             paths, roots = show_paths(raw, app.get("root_variables", [])) if s == "ok" else ([], [])
             item["path_dirs"] = paths
             item["declared_roots"] = [file_info(p) for p in roots]
-            exe = executables_at(paths + [os.path.join(r, "bin") for r in roots], app["executables"])
+            exe, unresolved = executables_at(paths + [os.path.join(r, "bin") for r in roots], app["executables"])
             item["executables"] = exe
+            if unresolved:
+                item["unresolved_executable_paths"] = unresolved
             if resolve:
                 if progress:
                     progress("load", name)
@@ -396,12 +518,17 @@ def collect(system, applications, module_init="", resolve=False, spider=False, t
                 if e["evidence"] == "preexisting_path":
                     continue
                 for p in (e["path"], e["realpath"]):
+                    if not p:
+                        continue
                     parent = Path(p).parent
                     if parent.name == "bin":
                         candidates.append(str(parent.parent))
             item["install_roots"] = [file_info(p) for p in dict.fromkeys(candidates)]
             if app.get("version_scheme") == "matlab":
-                metadata = matlab_metadata_candidates(candidates)
+                unresolved_metadata = []
+                metadata = matlab_metadata_candidates(candidates, unresolved_metadata)
+                if unresolved_metadata:
+                    item["unresolved_metadata_paths"] = unresolved_metadata
                 item["product_metadata_candidates"] = metadata
                 item["product_metadata"] = metadata[0] if metadata else {}
     return result
@@ -539,6 +666,53 @@ def maintenance_assessment(record, app, release_status):
             "maintenance_source": catalog_entry.get("source") or app.get("maintenance_source")}
 
 
+def finding_path_evidence(record, confirmed_root):
+    """Use only observations saved on this host, including when rendering offline."""
+    root = Path(confirmed_root) if confirmed_root else None
+    sources = [("Installation root", info) for info in record.get("install_roots", [])
+               if root is None or info.get("realpath") == str(root)]
+    executables = record.get("executables", []) + record.get("resolution", {}).get("executables", [])
+    sources.extend(("MATLAB executable", info) for info in executables
+                   if info.get("executable") == "matlab" and info.get("evidence") != "preexisting_path"
+                   and (root is None or root in Path(info.get("realpath") or "").parents))
+    if root is None:
+        sources.extend(("MATLAB executable", info) for info in record.get("unresolved_executable_paths", [])
+                       if info.get("executable") == "matlab")
+    active = record.get("modulefile", {})
+    sources.append(("Modulefile", active))
+    # A listed alias can name the active modulefile. Other files with the same
+    # module name lower in MODULEPATH may describe unrelated installations.
+    sources.extend(("Modulefile", info) for info in record.get("listed_files", [])
+                   if active.get("realpath") and info.get("realpath") == active["realpath"])
+    metadata = record.get("product_metadata_candidates") or [record.get("product_metadata", {})]
+    sources.extend(("Release metadata", item.get("file", {})) for item in metadata)
+    if root is None:
+        sources.extend(("Release metadata", item) for item in record.get("unresolved_metadata_paths", []))
+
+    paths = []
+    seen = set()
+    for kind, info in sources:
+        path, resolved = info.get("path"), info.get("realpath")
+        if not path or (kind, path) in seen:
+            continue
+        chain = info.get("symlink_chain", [])
+        trace_status = info.get("symlink_trace_status", "not_collected")
+        if trace_status == "not_collected" and info.get("unreadable"):
+            resolved = None
+        if trace_status == "not_collected" and info.get("is_symlink") and info.get("link_target"):
+            chain = [{"path": path, "target": info["link_target"]}]
+        if chain or info.get("is_symlink") or (resolved and resolved != path):
+            observation = {"kind": kind, "path": path, "realpath": resolved,
+                           "symlink_chain": chain, "symlink_trace_status": trace_status}
+            if info.get("symlink_trace_error"):
+                observation["symlink_trace_error"] = info["symlink_trace_error"]
+            if info.get("validation_status"):
+                observation["validation_status"] = info["validation_status"]
+            paths.append(observation)
+            seen.add((kind, path))
+    return paths
+
+
 def security_assessment(record, app, release_status, maintenance, platform):
     """Evaluate only the reviewed rules against evidence saved on the target system."""
     rules = app.get("advisories", [])
@@ -551,12 +725,17 @@ def security_assessment(record, app, release_status, maintenance, platform):
     if len(candidates) == 1 and candidates[0] == metadata:
         file = metadata.get("file", {})
         xml = Path(file.get("realpath") or "")
-        # Bind a finding to the observed installation, including on offline reassessment.
-        if (not file.get("unreadable") and xml.is_absolute() and xml.name == "VersionInfo.xml"
-                and xml.parent != Path(xml.anchor) and
-                any(r.get("realpath") == str(xml.parent) and not r.get("unreadable")
-                    for r in record.get("install_roots", []))):
-            root = xml.parent
+        observed = Path(file.get("path") or file.get("realpath") or "")
+        if (not file.get("unreadable") and file.get("symlink_trace_status", "complete") == "complete"
+                and observed.name == "VersionInfo.xml" and xml.is_absolute() and ".." not in xml.parts):
+            for item in record.get("install_roots", []):
+                physical = Path(item.get("realpath") or "")
+                if (not item.get("unreadable") and item.get("symlink_trace_status", "complete") == "complete"
+                        and observed.parent == Path(item.get("path") or item.get("realpath") or "")
+                        and physical.is_absolute() and physical != Path(physical.anchor)
+                        and physical == xml.parent):
+                    root = physical
+                    break
     release_label = metadata.get("release") or ""
     release = release_key(release_label, "matlab") if re.fullmatch(r"R20\d\d[ab]", release_label, re.I) else None
     build = metadata.get("version") or ""
@@ -575,6 +754,21 @@ def security_assessment(record, app, release_status, maintenance, platform):
     for rule in rules:
         if rule.get("platform") and platform and rule["platform"] != platform:
             continue
+        component = rule.get("component")
+        marker = None
+        present = metadata.get("components", {}).get(component) == "present"
+        if component and ("component_evidence" in metadata or "symlink_trace_status" in metadata.get("file", {})):
+            # A new snapshot must carry a verified marker tied to the same installed release.
+            saved = metadata.get("component_evidence", {}).get(component) or {}
+            expected = Path(metadata.get("file", {}).get("path") or "").parent / SIMULINK_LIBRARY
+            if root and saved.get("path") == str(expected):
+                marker = saved
+                if marker.get("status") == "verified":
+                    physical = Path(marker.get("realpath") or "")
+                    if (marker.get("symlink_trace_status") != "complete" or root not in physical.parents
+                            or ".." in physical.parts or not isinstance(marker.get("symlink_chain"), list)):
+                        marker = None
+            present = bool(present and marker and marker.get("status") == "verified")
         reason = None
         if uncertain:
             reason = "Verify the installation root and consistent production release metadata."
@@ -588,7 +782,7 @@ def security_assessment(record, app, release_status, maintenance, platform):
             continue
         elif rule.get("platform") and not platform:
             reason = "Recollect on the target to verify the operating system."
-        elif "component" in rule and metadata.get("components", {}).get(rule["component"]) != "present":
+        elif component and not present:
             reason = "Check whether Simulink is installed in this MATLAB release."
         elif "component" not in rule and not has_matlab:
             reason = "Verify the MATLAB executable in this installation root."
@@ -599,9 +793,18 @@ def security_assessment(record, app, release_status, maintenance, platform):
         finding = {"id": rule["id"], "source": rule["source"],
                    "status": "review_required" if reason else "affected",
                    "action": reason or rule["action"]}
+        if component:
+            finding["component"] = component
+            if marker:
+                finding["component_evidence"] = marker
         if root and not uncertain:
             finding["install_root"] = str(root)
         findings.append(finding)
+    if findings:
+        paths = finding_path_evidence(record, root if not uncertain else None)
+        if paths or "symlink_trace_status" in record.get("modulefile", {}):
+            for finding in findings:
+                finding["path_evidence"] = paths
     state = "review_required" if findings else "no_match"
     if any(f["status"] == "affected" for f in findings):
         state = "affected"
@@ -1032,7 +1235,7 @@ def rows(snapshots, apps):
                     "path_dirs": "; ".join(r.get("path_dirs", [])),
                     "alias_targets": "; ".join(r.get("alias_targets", [])),
                     "install_roots": "; ".join(dict.fromkeys(p["path"] for p in r.get("install_roots", []))),
-                    "install_realpaths": "; ".join(dict.fromkeys(p["realpath"] for p in r.get("install_roots", []))),
+                    "install_realpaths": "; ".join(dict.fromkeys(p["realpath"] for p in r.get("install_roots", []) if p.get("realpath"))),
                     "executables": "; ".join(dict.fromkeys(p["path"] for p in executable_records)),
                     "executable_realpaths": "; ".join(dict.fromkeys(p["realpath"] for p in executable_records)),
                     "preexisting_executables": "; ".join(dict.fromkeys(p["path"] for p in resolved if p["evidence"] == "preexisting_path")),
@@ -1066,6 +1269,65 @@ def no_security_actions(records):
     if not any(r.get("security_status") == "no_match" for r in records):
         return "No installations assessed against an advisory. Check discovery and catalog coverage below."
     return "No catalog actions identified in the collected evidence. See coverage by system below."
+
+
+def security_path_fields(finding):
+    """Format only path evidence saved on the collecting system."""
+    fields = []
+    component = finding.get("component_evidence") or {}
+    paths = finding.get("path_evidence", [])
+    if finding.get("install_root"):
+        fields.append(("Confirmed install root", finding["install_root"]))
+    if component:
+        status = component.get("status", "unknown")
+        check = ("Verified" if status == "verified" else "Review required (" + status.replace("_", " ") + ")")
+        if component.get("reason"):
+            check += ". " + component["reason"]
+        fields.append(("Simulink library check", check))
+        if component.get("path"):
+            fields.append(("Observed Simulink library", component["path"]))
+        if component.get("realpath"):
+            label = "Canonical Simulink library" if status == "verified" else "Canonical library target (unverified)"
+            fields.append((label, component["realpath"]))
+    elif finding.get("component") == "simulink":
+        fields.append(("Simulink library evidence", "Recollect to capture the library path and verification result."))
+
+    for info in paths:
+        kind = info.get("kind")
+        if kind not in ("Installation root", "MATLAB executable", "Modulefile", "Release metadata"):
+            kind = "Filesystem path"
+        if info.get("path"):
+            fields.append((kind + " (observed)", info["path"]))
+        if info.get("realpath") and info["realpath"] != info.get("path"):
+            fields.append((kind + " (resolved)", info["realpath"]))
+        if info.get("symlink_trace_status") == "incomplete":
+            problem = (info.get("symlink_trace_error") or "unresolved").replace("_", " ")
+            fields.append((kind + " link check", problem))
+        elif info.get("validation_status"):
+            fields.append((kind + " check", info["validation_status"].replace("_", " ")))
+
+    # A directory symlink can appear in the traces of an executable, metadata
+    # and the library. Report its exact readlink target once for this finding.
+    links = set()
+    incomplete = "path_evidence" not in finding and not component
+    for info in ([component] if component else []) + paths:
+        for hop in info.get("symlink_chain", []):
+            link, target = hop.get("path"), hop.get("target")
+            if link and target and (link, target) not in links:
+                fields.append(("Symlink -> immediate target", link + " -> " + target))
+                links.add((link, target))
+        if info.get("symlink_trace_status") == "not_collected":
+            incomplete = True
+    if incomplete:
+        fields.append(("Link evidence", "The snapshot has incomplete link history. Recollect on the target for the full chain."))
+    return fields
+
+
+def markdown_literal(value):
+    """Render filesystem evidence literally, including links or backticks in filenames."""
+    text = terminal_text(value)
+    delimiter = "`" * (1 + max((len(run) for run in re.findall(r"`+", text)), default=0))
+    return delimiter + " " + text + " " + delimiter
 
 
 def summary_rows(snapshots, apps, records):
@@ -1145,9 +1407,13 @@ def html_report(records, summary, apps, catalog, snapshots):
             url = finding.get("source", "")
             source = (f'<a href="{esc(url)}">{esc(finding["id"])}</a>' if url.startswith("https://")
                       else f'{esc(finding["id"])} ({esc(url)})')
+            fields = security_path_fields(finding)
+            evidence = ("<details><summary>Filesystem evidence</summary><dl>" +
+                        "".join(f"<dt>{esc(label)}</dt><dd>{esc(value)}</dd>" for label, value in fields) +
+                        "</dl></details>") if fields else ""
             actions.append([esc(r["system"]), esc(r.get("module")), badge(finding["status"]), source,
-                            esc(finding["action"]), esc(finding.get("install_root"))])
-    security = (table(["System", "Module", "Assessment", "Advisory", "Action", "Confirmed install root"], actions)
+                            esc(finding["action"]), evidence])
+    security = (table(["System", "Module", "Assessment", "Advisory", "Action", "Filesystem evidence"], actions)
                 if actions else "<p>" + esc(no_security_actions(records)) + "</p>")
     details = []
     detail_keys = ("module_version", "default_for", "modulefile", "modulefile_realpath", "modulefile_sha256",
@@ -1279,8 +1545,8 @@ def terminal_report(snapshots, apps, catalog, width=100, color=False):
         label = finding["status"].replace("_", " ").upper()
         add(f"{label}  {r['system']}  |  {r['module']}  |  {finding['id']}", tone=tone)
         field("Action", finding["action"], tone=tone)
-        if finding.get("install_root"):
-            field("Confirmed root", finding["install_root"])
+        for caption, value in security_path_fields(finding):
+            field(caption, value)
         field("Source", finding.get("source"))
     if not actions:
         add(no_security_actions(computed.values()))
@@ -1438,11 +1704,20 @@ def report(snapshots, apps, catalog, dest, show_terminal=False, width=None, colo
              "## Security actions", ""]
     actions = [(r, finding) for r in records for finding in r.get("security_findings", [])]
     if actions:
-        lines += ["| System | Module | Assessment | Advisory | Action | Confirmed install root | Source |", "|---|---|---|---|---|---|---|"]
+        lines += ["| System | Module | Assessment | Advisory | Action | Install root (confirmed) | Source |", "|---|---|---|---|---|---|---|"]
         for r, finding in actions:
             values = (r["system"], r.get("module"), finding["status"], finding["id"], finding["action"],
                       finding.get("install_root"), finding.get("source"))
-            lines.append("| " + " | ".join(html.escape(md_cell(value), quote=False) for value in values) + " |")
+            cells = [re.sub(r"([\\`*_\[\]()!~])", r"\\\1", html.escape(terminal_text(value), quote=False))
+                     .replace("|", "&#124;") for value in values]
+            lines.append("| " + " | ".join(cells) + " |")
+        for r, finding in actions:
+            fields = security_path_fields(finding)
+            if fields:
+                identity = " · ".join(markdown_literal(v) for v in (r["system"], r.get("module"), finding["id"]))
+                lines.extend(["", "### Filesystem evidence for " + identity, ""])
+                for label, value in fields:
+                    lines.append("- **" + label + "** " + markdown_literal(value))
     else:
         lines.append(no_security_actions(records))
     lines += ["", "## Vendor release baseline", "", "| Application | Vendor release | Source |", "|---|---|---|"]
@@ -1488,22 +1763,43 @@ def load_snapshots(paths):
     return list(results.values())
 
 
-def fingerprint(record, compare_components=True):
+def fingerprint(record, compare_components=True, compare_links=True):
     # Compare concrete evidence, not timestamps of collection or directory mtime.
+    def path_fields(info, is_file=True):
+        keys = ("path", "realpath", "link_target", "unreadable")
+        if is_file:
+            keys += ("sha256", "size", "mtime_ns")
+        if compare_links:
+            keys += ("symlink_chain", "symlink_trace_status", "symlink_trace_error")
+        result = {k: info.get(k) for k in keys}
+        if not compare_links and info.get("unreadable"):
+            # Older snapshots kept a guessed realpath even for dangling links.
+            result["realpath"] = None
+        return result
+
     def files(items):
-        return [{k: i.get(k) for k in ("path", "realpath", "link_target", "sha256", "size", "mtime_ns", "unreadable")} for i in items]
+        return [path_fields(info) for info in items]
+
     def metadata(value):
         # The XML fingerprint already covers its general-release description.
-        return {k: v for k, v in value.items()
-                if k != "general_release" and (compare_components or k != "components")}
+        data = {k: v for k, v in value.items() if k not in ("general_release", "component_evidence", "components")}
+        if "file" in data:
+            data["file"] = path_fields(data["file"])
+        if compare_components and "components" in value:
+            data["components"] = value["components"]
+            if compare_links and "component_evidence" in value:
+                data["component_evidence"] = value["component_evidence"]
+        return data
     primary = record.get("product_metadata", {})
-    roots = [{k: i.get(k) for k in ("path", "realpath", "link_target", "unreadable")} for i in record.get("install_roots", [])]
+    roots = [path_fields(info, is_file=False) for info in record.get("install_roots", [])]
     return {"modulefile": files([record["modulefile"]]) if record.get("modulefile") else [],
             "listed_files": files(record.get("listed_files", [])),
             "alias_targets": record.get("alias_targets", []),
             "default_for": record.get("default_for", []),
             "install_roots": roots,
             "executables": files(record.get("executables", [])),
+            "unresolved_executable_paths": files(record.get("unresolved_executable_paths", [])) if compare_links else [],
+            "unresolved_metadata_paths": files(record.get("unresolved_metadata_paths", [])) if compare_links else [],
             "loaded_executables": files([e for e in record.get("resolution", {}).get("executables", []) if e["evidence"] != "preexisting_path"]),
             "product_metadata": metadata(primary),
             "product_metadata_candidates": [metadata(m) for m in record.get("product_metadata_candidates", [primary] if primary else [])]}
@@ -1536,7 +1832,8 @@ def diff(before, after):
                 else:
                     # An older collector never checked for the block library.
                     components_collected = all("components" in row.get("product_metadata", {}) for row in (l, r))
-                    m, n = fingerprint(l, components_collected), fingerprint(r, components_collected)
+                    links_collected = a.get("symlink_traces_collected") and b.get("symlink_traces_collected")
+                    m, n = (fingerprint(row, components_collected, links_collected) for row in (l, r))
                     fields = [k for k in m if m[k] != n[k]]
                     item.update(status="evidence_changed" if fields else "no_observed_change",
                                 changed_fields=fields)

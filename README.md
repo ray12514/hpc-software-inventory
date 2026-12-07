@@ -265,6 +265,12 @@ directory and recommends upgrading Simulink to R2026b or later. A module named `
 (R2025a) or `25.2` (R2025b) can identify a release family. The label alone cannot
 establish which products are installed there. [CVE record](https://nvd.nist.gov/vuln/detail/cve-2026-105043) · [MathWorks version mapping](https://www.mathworks.com/support/requirements/previous-releases.html)
 
+For a linked installation, read **Security actions** in `report.md`. Each finding can show the module's install path, the links encountered along that path, their immediate targets, and the final installation directory. For example, `/apps/matlab/current` might point to `supported`, which in turn points to `/shared/mathworks/R2024a`. Relative targets are interpreted from the directory containing each link. Two modules on the same system can lead to one physical installation.
+
+The Simulink evidence identifies the standard library the collector checked (`toolbox/simulink/blocks/library/simulink.slx`) and the result. A dangling link, a loop, an unreadable library, or a target outside the release directory requires verification. The collector inspects paths described by the module environment and the expected library location. The finding identifies an installed version covered by the advisory. Determining whether a user opened a malicious model requires separate evidence.
+
+Run a fresh `fleet --resolve` collection to capture the link chain on each system. Regenerating a report from an older snapshot can show any paths or leaf link targets it recorded. Intermediate links that the old collector skipped require a fresh collection.
+
 | Report status | How to use it |
 | --- | --- |
 | `affected` | The captured installation evidence meets a reviewed rule. Follow its action and source for the listed root. Aliases can point to the same installation |
