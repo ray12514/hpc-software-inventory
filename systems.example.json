@@ -1,6 +1,6 @@
 {
   "defaults": {
-    "username": "your-login"
+    "transport": "auto"
   },
   "systems": {
     "cluster-a": {"host": "your-cluster-a-alias", "site": "your-site"},

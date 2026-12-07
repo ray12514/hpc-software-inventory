@@ -5,19 +5,27 @@ import csv
 import datetime as dt
 import hashlib
 import html
+import ipaddress
 import json
 import os
 from pathlib import Path
 import re
+import selectors
 import shlex
 import shutil
+import socket
 import subprocess
 import sys
 import textwrap
+import time
 import xml.etree.ElementTree as ET
 
 SCHEMA = 1
 FRAME = "HPC_SOFTWARE_INVENTORY_JSON:"
+STAGE = "HPC_SOFTWARE_INVENTORY_STAGE:"
+PROBE_STAGES = {"started": "Remote Python started", "avail": "Listing available modules",
+                "spider": "Checking the module hierarchy", "show": "Reading module definition",
+                "load": "Checking module load"}
 HERE = Path(__file__).resolve().parent
 NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.+/@=-]*$")
 SYSTEM = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
@@ -26,15 +34,14 @@ MAX_FILE = 2 * 1024 * 1024
 BOOTSTRAP = r'''
 export LC_ALL=C
 export LMOD_COLORIZE=no
-if ! type module >/dev/null 2>&1; then
-    if [ -n "$INV_MODULE_INIT" ]; then
-        [ -r "$INV_MODULE_INIT" ] && . "$INV_MODULE_INIT"
-    else
-        for init in /etc/profile.d/modules.sh /etc/profile.d/lmod.sh /usr/share/lmod/lmod/init/bash /usr/share/Modules/init/bash /usr/share/modules/init/bash; do
-            if [ -r "$init" ]; then . "$init"; fi
-            if type module >/dev/null 2>&1; then break; fi
-        done
-    fi
+if [ -n "$INV_MODULE_INIT" ]; then
+    [ -f "$INV_MODULE_INIT" ] && [ -r "$INV_MODULE_INIT" ] || exit 81
+    . "$INV_MODULE_INIT" || exit 82
+elif ! type module >/dev/null 2>&1; then
+    for init in /etc/profile.d/modules.sh /etc/profile.d/lmod.sh /usr/share/lmod/lmod/init/bash /usr/share/Modules/init/bash /usr/share/modules/init/bash; do
+        if [ -r "$init" ]; then . "$init"; fi
+        if type module >/dev/null 2>&1; then break; fi
+    done
 fi
 type module >/dev/null 2>&1 || exit 79
 '''
@@ -82,17 +89,35 @@ def module_call(args, init, timeout, script=None, root_vars=()):
         return "timeout", ""
     except OSError:
         return "shell_error", ""
-    status = {0: "ok", 79: "module_unavailable", 80: "load_failed"}.get(run.returncode, "command_failed")
+    status = {0: "ok", 79: "module_unavailable", 80: "load_failed",
+              81: "module_init_unreadable", 82: "module_init_failed"}.get(run.returncode, "command_failed")
     return status, run.stdout
 
 
-def parse_avail(output, aliases):
+def valid_module_name(name):
+    return bool(NAME.fullmatch(name)) and all(part not in ("", ".", "..") for part in name.split("/"))
+
+
+def module_base(name, aliases):
+    """Identify a root product or a categorized product followed by an optional version."""
+    if not valid_module_name(name):
+        return None
+    parts = name.split("/")
+    keys = {alias.casefold() for alias in aliases}
+    matches = [i for i, part in enumerate(parts) if part.casefold() in keys]
+    if len(matches) == 1:
+        i = matches[0]
+        if i == 0 or i >= len(parts) - 2:
+            return "/".join(parts[:i + 1])
+    return None
+
+
+def parse_avail(output, aliases=None):
     """Parse terse Lmod/Tcl listings, preserving modulepath and alias target."""
-    keys = {a.casefold() for a in aliases}
     directory = None
     entries = {}
     for line in output.splitlines():
-        line = line.strip()
+        line = re.sub(r"\x1b\[[0-9;:]*m", "", line).strip()
         if line.startswith("/") and line.endswith(":"):
             directory = line[:-1]
             continue
@@ -100,19 +125,18 @@ def parse_avail(output, aliases):
             continue
         # Terse output normally one token, with optional default/tag annotation.
         # Lmod module aliases use name(@target); Tcl may use name(default).
-        match = re.fullmatch(r"([^\s()<>]+)(?:\s*\(([^)]*)\))?(?:\s*<[^>]*>)*(?:\s*\[[^]]*\])?", line)
+        match = re.fullmatch(r"([^\s()<>\[\]]+)((?:\s*(?:\([^()]*\)|<[^<>]*>|\[[^\[\]]*\]))*)", line)
         if not match:
             continue
-        name, tag = match.groups()
-        if name.endswith("/") or not NAME.fullmatch(name):
-            continue
-        if name.split("/")[0].casefold() not in keys:
+        name, tags = match.groups()
+        if not valid_module_name(name) or (aliases is not None and not module_base(name, aliases)):
             continue
         entry = entries.setdefault(name, {"module": name, "listed_modulepaths": [], "alias_targets": [], "availability": "visible"})
         if directory and directory not in entry["listed_modulepaths"]:
             entry["listed_modulepaths"].append(directory)
-        if tag and tag.startswith("@") and NAME.fullmatch(tag[1:]) and tag[1:] not in entry["alias_targets"]:
-            entry["alias_targets"].append(tag[1:])
+        for target in re.findall(r"\(@([^()]+)\)", tags):
+            if valid_module_name(target) and target not in entry["alias_targets"]:
+                entry["alias_targets"].append(target)
     return entries
 
 
@@ -215,8 +239,10 @@ def resolve_module(name, app, init, timeout):
                 result.append(dict(file_info(path), executable=exe,
                                    evidence="loaded_path_changed" if changed else "preexisting_path",
                                    before=before.get(exe) or None))
+    base = module_base(name, app["module_names"])
     return {"status": status, "executables": result, "roots": roots if status == "ok" else [],
-            "matching_loaded_labels": [m for m in loaded_after if m.split("/")[0].casefold() == name.split("/")[0].casefold()],
+            "matching_loaded_labels": [m for m in loaded_after if base and
+                                       (module_base(m, app["module_names"]) or "").casefold() == base.casefold()],
             "already_loaded": name in loaded_before}
 
 
@@ -295,43 +321,59 @@ def matlab_metadata_candidates(roots):
     return candidates
 
 
-def collect(system, applications, module_init="", resolve=False, spider=False, timeout=30):
+def collect(system, applications, module_init="", resolve=False, spider=False, timeout=30,
+            progress=None):
     result = {"schema": SCHEMA, "system": system, "platform": sys.platform, "collected_at": now(), "status": "ok",
               "scope": "current module environment", "resolution_enabled": resolve, "applications": {}}
+    if progress:
+        progress("avail")
     status, output = module_call(["-t", "avail"], module_init, timeout)
     result["status"] = status
-    spider_status, spider_output = ("not_requested", "")
+    available = parse_avail(output) if status == "ok" else {}
+    if status == "ok":
+        result["available_module_count"] = len(available)
+    spider_status, hierarchy = "not_requested", {}
     if spider and status == "ok":
+        if progress:
+            progress("spider")
         spider_status, spider_output = module_call(["-t", "spider"], module_init, timeout)
+        if spider_status == "ok":
+            hierarchy = parse_avail(spider_output)
         result["spider_requested"] = True
+    aliases = {alias.casefold() for app in applications.values() for alias in app["module_names"]}
+    product_bases = {}
+    for name in available.keys() | hierarchy.keys():
+        base = module_base(name, aliases)
+        if base is not None:
+            product_bases[name] = base
     for app_id, app in applications.items():
         app_result = {"records": [], "discovery_status": status, "defaults": [], "spider_status": "not_requested"}
         result["applications"][app_id] = app_result
         if status != "ok":
             continue
-        entries = parse_avail(output, app["module_names"])
         if spider:
-            if spider_status == "ok":
-                for name, entry in parse_avail(spider_output, app["module_names"]).items():
-                    if name not in entries:
-                        entry["availability"] = "spider_only"
-                        entries[name] = entry
             app_result["spider_status"] = "ok" if spider_status == "ok" else "partial_or_unsupported"
-        visible = sorted({name.split("/")[0] for name, e in entries.items() if e["availability"] == "visible"})
+        names = {alias.casefold() for alias in app["module_names"]}
+        bases = {name: base for name, base in product_bases.items() if base.rsplit("/", 1)[-1].casefold() in names}
+        visible = sorted({base for name, base in bases.items() if name in available})
         for base in visible:
+            if progress:
+                progress("show", base)
             s, raw = module_call(["show", base], module_init, timeout)
             path = show_path(raw) if s == "ok" else None
             app_result["defaults"].append({"name": base, "status": s, "modulefile": file_info(path)})
-        for name, entry in sorted(entries.items()):
-            item = dict(entry)
+        for name, base in sorted(bases.items()):
+            item = dict(available[name]) if name in available else dict(hierarchy[name], availability="spider_only")
             app_result["records"].append(item)
-            item["module_version"] = name.split("/", 1)[1] if "/" in name else ""
-            if entry["availability"] != "visible":
+            item["module_version"] = name[len(base):].lstrip("/")
+            if item["availability"] != "visible":
                 item["show_status"] = "not_visible"
                 continue
+            if progress:
+                progress("show", name)
             s, raw = module_call(["show", name], module_init, timeout)
             item["show_status"] = s
-            item["listed_files"] = listed_files(entry)
+            item["listed_files"] = listed_files(item)
             item["modulefile"] = file_info(show_path(raw)) if s == "ok" else {}
             item["default_for"] = [
                 d["name"] for d in app_result["defaults"]
@@ -343,6 +385,8 @@ def collect(system, applications, module_init="", resolve=False, spider=False, t
             exe = executables_at(paths + [os.path.join(r, "bin") for r in roots], app["executables"])
             item["executables"] = exe
             if resolve:
+                if progress:
+                    progress("load", name)
                 item["resolution"] = resolve_module(name, app, module_init, timeout)
             candidates = list(roots) + [r["path"] for r in item.get("resolution", {}).get("roots", [])]
             for e in exe + item.get("resolution", {}).get("executables", []):
@@ -561,46 +605,267 @@ def security_assessment(record, app, release_status, maintenance, platform):
     return {"security_status": state, "security_findings": findings}
 
 
+def local_destination(host):
+    name = host.lower().rstrip(".")
+    if name == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(name.strip("[]")).is_loopback
+    except ValueError:
+        pass
+    hostname = socket.gethostname().lower().rstrip(".")
+    short = hostname.split(".")[0]
+    if name in {hostname, short}:
+        return True
+    if "." in hostname or not name.startswith(short + "."):
+        return False
+    # A short kernel hostname can have a qualified DNS name. Bound the local
+    # resolver call so stalled NSS cannot delay the rest of the fleet.
+    try:
+        lookup = subprocess.run([sys.executable, "-I", "-c", "import socket; print(socket.getfqdn())"],
+                                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=2)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return lookup.returncode == 0 and name == lookup.stdout.strip().lower().rstrip(".")
+
+
+def fleet_route(system, site):
+    transport = site.get("transport", "auto")
+    if transport == "local":
+        return True, "local (current login, explicitly selected)"
+    destination, _ = ssh_settings(system, site)
+    try:
+        run = subprocess.run(["ssh", "-G", destination], stdin=subprocess.DEVNULL,
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+                             errors="replace", timeout=3)
+    except (OSError, subprocess.TimeoutExpired):
+        run = None
+    fields = {}
+    if run is not None and run.returncode == 0:
+        for line in run.stdout.splitlines():
+            key, _, value = line.partition(" ")
+            if key in {"hostname", "user", "port", "proxyjump", "proxycommand"}:
+                fields[key] = value.strip()
+    host, user, port = (fields.get(key, "") for key in ("hostname", "user", "port"))
+    if (not re.fullmatch(r"[A-Za-z0-9_.:%\[\]-]+", host)
+            or not re.fullmatch(r"[A-Za-z0-9_@.\\-]+", user) or not re.fullmatch(r"[0-9]+", port)):
+        return False, f"SSH destination {destination} (effective settings unavailable)"
+    effective = f"{destination} (HostName {host}, User {user}, Port {port})"
+    proxied = any(fields.get(key, "none").lower() != "none" for key in ("proxyjump", "proxycommand"))
+    if transport == "auto" and port == "22" and not proxied:
+        try:
+            import pwd
+            if user == pwd.getpwuid(os.geteuid()).pw_name and local_destination(host):
+                return True, f"local via {effective}"
+        except (ImportError, KeyError, OSError):
+            pass
+    return False, f"SSH destination {effective}"
+
+
+def ssh_settings(system, site):
+    host = site.get("host")
+    if (not isinstance(host, str) or not HOST.fullmatch(host) or host.startswith(("-", "@"))
+            or host.endswith("@") or host.count("@") > 1):
+        raise ValueError(f"System {system} needs a valid host (SSH alias or hostname)")
+    user = site.get("username")
+    if user and "@" not in host:
+        if not isinstance(user, str) or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", user):
+            raise ValueError(f"Invalid username for system {system}")
+        host = user + "@" + host
+    python = site.get("python", "python3")
+    if not isinstance(python, str) or not re.fullmatch(r"(?:/[A-Za-z0-9_.+/@-]+|[A-Za-z0-9][A-Za-z0-9_.+@-]*)", python):
+        raise ValueError(f"System {system} needs a Python executable name or absolute path")
+    return host, python
+
+
+def fleet_targets(path, requested):
+    try:
+        config = read_json(path)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"{path}, line {exc.lineno}, column {exc.colno}: {exc.msg}") from exc
+    if not isinstance(config, dict) or not isinstance(config.get("systems"), dict) or not config["systems"]:
+        raise ValueError(f"{path} must contain a nonempty 'systems' object keyed by system ID")
+    systems = config["systems"]
+    if any(not SYSTEM.fullmatch(key) for key in systems):
+        raise ValueError(f"{path} contains an invalid system ID")
+    defaults = config.get("defaults", {})
+    if not isinstance(defaults, dict):
+        raise ValueError(f"'defaults' in {path} must be an object")
+
+    targets = []
+    for system in dict.fromkeys(requested or systems):
+        if system not in systems:
+            raise ValueError(f"Unknown system ID {system!r} in {path}. Available IDs: {', '.join(systems)}")
+        if not isinstance(systems[system], dict):
+            raise ValueError(f"System {system} must be an object with a 'host' setting")
+        site = {**defaults, **systems[system]}
+        if site.get("transport", "auto") not in ("local", "ssh", "auto"):
+            raise ValueError(f"System {system} transport must be auto, local or ssh")
+        if site.get("transport") != "local":
+            ssh_settings(system, site)
+        for key in ("module_init", "site"):
+            if site.get(key) is not None and not isinstance(site[key], str):
+                raise ValueError(f"System {system} needs a string for {key}")
+        targets.append((system, site))
+    return targets
+
+
 def failed(system, status, applications):
     return {"schema": SCHEMA, "system": system, "collected_at": now(), "status": status,
             "applications": {a: {"records": [], "discovery_status": status} for a in applications}}
 
 
+SSH_HINTS = {
+    "ssh_unavailable": "Check that the OpenSSH client is installed on this controller.",
+    "ssh_startup_timeout": "Remote Python did not signal startup. Check the SSH alias, login, and configured Python.",
+    "remote_collection_timeout": "Remote Python started. Check the last reported stage or increase --host-timeout.",
+    "ssh_authentication_failed": "SSH authentication failed. For a password or MFA prompt, run --interactive from a terminal.",
+    "ssh_host_key_failed": "SSH host-key verification failed. Verify the fingerprint through your site's trusted procedure.",
+    "ssh_dns_failed": "SSH could not resolve a hostname. Check the displayed destination and any configured jump host.",
+    "ssh_connection_failed": "The SSH connection failed. Check the displayed destination, port, network and any required gateway.",
+    "remote_python_unavailable": "Check the configured remote Python 3.9+ executable in systems.json and Bash if using --login-shell.",
+    "remote_python_unsupported": "Set python in systems.json to Python 3.9 or newer.",
+    "remote_probe_failed": "Remote Python started but the collector exited. Check the site Python and module setup.",
+    "ssh_or_remote_command_failed": "Check SSH access and remote-command support using the configured Python on this host.",
+    "invalid_remote_response": "The remote command returned an invalid inventory response. Check remote shell startup and Python.",
+    "module_unavailable": "Set module_init in systems.json to the site's Bash module initialization script.",
+    "module_init_unreadable": "Check that module_init in systems.json names a readable file on the selected host.",
+    "module_init_failed": "Check that the configured module_init script works in noninteractive Bash.",
+    "timeout": "Module listing timed out. Check the module environment or increase --module-timeout.",
+    "shell_error": "The collector could not start Bash. Check Bash on the selected host.",
+    "command_failed": "Module listing failed. Check module initialization on this host.",
+}
+
+
+def ssh_failure_status(code, diagnostics, stage):
+    if code is None:
+        return "remote_collection_timeout" if stage else "ssh_startup_timeout"
+    if code == 86 and stage == "started":
+        return "remote_python_unsupported"
+    if code == 255:
+        for status, fragments in (
+            ("ssh_host_key_failed", (b"host key verification failed", b"remote host identification has changed")),
+            ("ssh_authentication_failed", (b"permission denied (", b"permission denied, please try again",
+                                           b"authentication failed", b"too many authentication failures")),
+            ("ssh_dns_failed", (b"could not resolve hostname",)),
+            ("ssh_connection_failed", (b"connection refused", b"connection timed out", b"operation timed out",
+                                       b"connection reset", b"connection closed", b"no route to host",
+                                       b"network is unreachable")),
+        ):
+            if any(fragment in diagnostics for fragment in fragments):
+                return status
+    if not stage and code in (126, 127):
+        return "remote_python_unavailable"
+    return "remote_probe_failed" if stage and code != 255 else "ssh_or_remote_command_failed"
+
+
+def stream_ssh(ssh, interactive, timeout, module_names):
+    """Read live protocol lines and return frames, without relaying arbitrary remote output."""
+    frames = []
+    stage = ""
+    diagnostics = b""
+    pending = bytearray()
+    deadline = time.monotonic() + timeout
+
+    def accept_line(raw):
+        nonlocal stage
+        if raw.startswith(FRAME.encode()):
+            if len(frames) < 2:
+                frames.append(bytes(raw[len(FRAME):]))
+        elif len(raw) <= 256 and raw.startswith(STAGE.encode()):
+            payload = raw[len(STAGE):].decode("ascii", "replace")
+            name, separator, module = payload.partition("\t")
+            if name not in PROBE_STAGES or (not stage and name != "started"):
+                return
+            if separator and (name not in ("load", "show") or not NAME.fullmatch(module)
+                              or not module_base(module, module_names)):
+                return
+            stage = name
+            print("  " + PROBE_STAGES[name] + (" " + module if module else ""), file=sys.stderr, flush=True)
+
+    # Give SSH a regular file for stdin so a blocked login cannot block a write of the collector.
+    with open(__file__, "rb") as source, subprocess.Popen(
+        ssh, stdin=source, stdout=subprocess.PIPE, stderr=None if interactive else subprocess.PIPE,
+    ) as process, selectors.DefaultSelector() as streams:
+        streams.register(process.stdout, selectors.EVENT_READ)
+        if process.stderr is not None:
+            streams.register(process.stderr, selectors.EVENT_READ)
+        try:
+            while streams.get_map():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None, frames, diagnostics, stage
+                for key, _ in streams.select(remaining):
+                    chunk = os.read(key.fd, 65536)
+                    if not chunk:
+                        streams.unregister(key.fileobj)
+                        if key.fileobj is process.stdout and pending:
+                            accept_line(pending.rstrip(b"\r"))
+                        continue
+                    if key.fileobj is process.stderr:
+                        diagnostics = (diagnostics + chunk.lower())[-16384:]
+                        continue
+                    # Continue the search at the boundary of the previous partial line.
+                    start = len(pending)
+                    pending.extend(chunk)
+                    end = pending.find(b"\n", start)
+                    while end != -1:
+                        accept_line(pending[:end].rstrip(b"\r"))
+                        del pending[:end + 1]
+                        end = pending.find(b"\n")
+            code = process.wait(timeout=max(0, deadline - time.monotonic()))
+            return code, frames, diagnostics, stage
+        except subprocess.TimeoutExpired:
+            return None, frames, diagnostics, stage
+        finally:
+            if process.poll() is None:
+                process.kill()
+
+
 def remote(system, site, applications, args):
-    host = site["host"]
-    username = site.get("username")
-    if username and "@" not in host:
-        if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", username):
-            raise ValueError("Invalid username for " + system)
-        host = username + "@" + host
-    python = site.get("python", "python3")
-    if not HOST.fullmatch(host) or not re.fullmatch(r"(?:/[A-Za-z0-9_.+/@-]+|[A-Za-z0-9][A-Za-z0-9_.+@-]*)", python):
-        raise ValueError("Invalid host alias or Python executable for " + system)
+    host, python = ssh_settings(system, site)
     config = {"system": system, "applications": applications, "module_init": site.get("module_init", ""),
               "resolve": args.resolve, "spider": args.spider, "timeout": args.module_timeout}
     command = shlex.quote(python) + " - _probe " + shlex.quote(json.dumps(config, separators=(",", ":")))
+    if getattr(args, "login_shell", False):
+        command = "bash -lc " + shlex.quote("exec " + command)
     ssh = ["ssh", "-T", "-o", "ConnectTimeout=15", "-o", "StrictHostKeyChecking=yes"]
-    if not args.interactive:
-        ssh += ["-o", "BatchMode=yes"]
+    ssh += ["-o", "BatchMode=no" if args.interactive else "BatchMode=yes"]
     ssh += [host, command]
+
+    print("  Waiting for SSH login and remote Python startup", file=sys.stderr, flush=True)
+    module_names = {name.casefold() for app in applications.values() for name in app["module_names"]}
     try:
-        run = subprocess.run(ssh, input=Path(__file__).read_text(encoding="utf-8"),
-                             stdout=subprocess.PIPE, stderr=None if args.interactive else subprocess.PIPE,
-                             text=True, errors="replace", timeout=args.host_timeout)
-    except subprocess.TimeoutExpired:
-        return failed(system, "ssh_timeout", applications)
+        code, frames, diagnostics, stage = stream_ssh(ssh, args.interactive, args.host_timeout, module_names)
     except OSError:
-        return failed(system, "ssh_unavailable", applications)
-    if run.returncode:
-        return failed(system, "ssh_or_remote_command_failed", applications)
-    frames = [x[len(FRAME):] for x in run.stdout.splitlines() if x.startswith(FRAME)]
-    try:
-        result = json.loads(frames[0]) if len(frames) == 1 else None
-        if not result or result.get("schema") != SCHEMA or result.get("system") != system:
-            raise ValueError()
-        return result
-    except (ValueError, TypeError, AttributeError):
-        return failed(system, "invalid_remote_response", applications)
+        status = "ssh_unavailable"
+    else:
+        if code != 0:
+            status = ssh_failure_status(code, diagnostics, stage)
+        else:
+            try:
+                result = json.loads(frames[0]) if len(frames) == 1 else None
+                if not isinstance(result, dict) or result.get("schema") != SCHEMA or result.get("system") != system:
+                    raise ValueError()
+                if not isinstance(result.get("applications"), dict) or result.get("status") not in (
+                    "ok", "module_unavailable", "module_init_unreadable", "module_init_failed",
+                    "timeout", "shell_error", "load_failed", "command_failed",
+                ):
+                    raise ValueError()
+                for app_id in applications:
+                    app_data = result["applications"].get(app_id)
+                    if (not isinstance(app_data, dict) or not isinstance(app_data.get("records"), list)
+                            or not isinstance(app_data.get("discovery_status"), str)):
+                        raise ValueError()
+            except (ValueError, TypeError):
+                status = "invalid_remote_response"
+            else:
+                result["transport"] = "ssh"
+                if result["status"] in SSH_HINTS:
+                    print("  " + SSH_HINTS[result["status"]], file=sys.stderr, flush=True)
+                return result
+    print("  " + SSH_HINTS[status], file=sys.stderr, flush=True)
+    return failed(system, status, applications)
 
 
 def rows(snapshots, apps):
@@ -648,6 +913,27 @@ def md_cell(x):
     return str("—" if x is None or x == "" else x).replace("|", "\\|").replace("\n", " ")
 
 
+def empty_discovery_note(snap, data):
+    status = data.get("discovery_status", "not_collected")
+    if status != "ok":
+        return "Visibility unknown (" + status + ")."
+    if data.get("records"):
+        return "Listed in the module hierarchy only. Establish the module's prerequisite environment."
+    count = snap.get("available_module_count")
+    if count is None:
+        return "No matching modules. This snapshot did not record the module count."
+    if count == 0:
+        return "module -t avail returned 0 recognizable module names. Check module initialization. For SSH, try --login-shell."
+    return (f"module -t avail listed {count} module names with no matching names for this application. "
+            "Check the site module name against the catalog or use --spider with Lmod.")
+
+
+def no_security_actions(records):
+    if not any(r.get("security_status") == "no_match" for r in records):
+        return "No installations assessed against an advisory. Check discovery and catalog coverage below."
+    return "No catalog actions identified in the collected evidence. See coverage by system below."
+
+
 def summary_rows(snapshots, apps, records):
     summary = []
     for snap in snapshots:
@@ -660,7 +946,7 @@ def summary_rows(snapshots, apps, records):
             default = [r for r in visible if r.get("default_for")]
             defaults = list(dict.fromkeys(r["module"] + ": " + r["status"] for r in default))
             if not visible:
-                review = "No visible module" if data.get("discovery_status") == "ok" else "Not collected / discovery failed"
+                review = empty_discovery_note(snap, data)
             elif states == {"older_release"}:
                 review = "Only older release families indicated"
             elif states == {"newer_than_baseline"}:
@@ -686,7 +972,8 @@ def summary_rows(snapshots, apps, records):
                     security_counts.append(f"{caption} ({count})")
             security_review = ", ".join(security_counts) or "No module evidence assessed"
             summary.append({"system": snap["system"], "site": snap.get("site"), "application": app_id,
-                            "target_release": app.get("latest_release"), "visible_modules": len(visible),
+                            "target_release": app.get("latest_release"),
+                            "visible_modules": len(visible) if data.get("discovery_status") == "ok" else None,
                             "defaults": "; ".join(defaults), "review": review, "security_review": security_review})
     return summary
 
@@ -727,7 +1014,7 @@ def html_report(records, summary, apps, catalog, snapshots):
             actions.append([esc(r["system"]), esc(r.get("module")), badge(finding["status"]), source,
                             esc(finding["action"]), esc(finding.get("install_root"))])
     security = (table(["System", "Module", "Assessment", "Advisory", "Action", "Confirmed install root"], actions)
-                if actions else "<p>No catalog actions identified in the collected evidence. See coverage by system below.</p>")
+                if actions else "<p>" + esc(no_security_actions(records)) + "</p>")
     details = []
     detail_keys = ("module_version", "default_for", "modulefile", "modulefile_realpath", "modulefile_sha256",
                    "listed_modulepaths", "alias_targets", "install_roots", "install_realpaths", "executables", "executable_realpaths",
@@ -862,7 +1149,7 @@ def terminal_report(snapshots, apps, catalog, width=100, color=False):
             field("Confirmed root", finding["install_root"])
         field("Source", finding.get("source"))
     if not actions:
-        add("No catalog actions identified in the collected evidence. See coverage by system below.")
+        add(no_security_actions(computed.values()))
 
     for snap in snapshots:
         system = snap["system"]
@@ -874,6 +1161,14 @@ def terminal_report(snapshots, apps, catalog, width=100, color=False):
         add(label, tone="heading")
         add("-" * width, tone="heading")
         add("Collection: " + ("discovery complete" if status == "ok" else terminal_text(status)), tone="good" if status == "ok" else "error")
+        if snap.get("transport") == "ssh":
+            field("Transport", "Remote Python completed over SSH.", depth=2)
+        elif snap.get("transport") == "local":
+            field("Transport", "Collected on this machine.", depth=2)
+        if status != "ok":
+            hint = SSH_HINTS.get(status)
+            if hint:
+                field("Next check", hint, depth=2, tone="review")
         if snap.get("collected_at"):
             add("Collected:  " + terminal_text(snap["collected_at"]), tone="muted")
 
@@ -886,12 +1181,12 @@ def terminal_report(snapshots, apps, catalog, width=100, color=False):
             display = app.get("display", app_id)
             vendor = terminal_text(app.get("latest_release"), "unverified")
             add()
-            add(f"{display}  |  {count} visible" + (f" + {hidden} hierarchy-only" if hidden else "") + f"  |  Vendor release: {vendor}",
+            visibility = f"{count} visible" if observed.get("discovery_status") == "ok" else "visibility unknown"
+            add(f"{display}  |  {visibility}" + (f" + {hidden} hierarchy-only" if hidden else "") + f"  |  Vendor release: {vendor}",
                 tone="heading")
             field("Security coverage", system_summary["security_review"], depth=2)
             if not records:
-                missing = computed.get((system, app_id, None), {}).get("status", "not_collected")
-                add("No visible module in this context." if missing == "not_visible" else "Discovery status: " + terminal_text(missing), "  ", tone="review")
+                add(system_summary["review"], "  ", tone="review")
                 continue
             trees = list(dict.fromkeys(p for record in records for p in record.get("listed_modulepaths", [])))
             for i, tree in enumerate(trees):
@@ -1015,7 +1310,7 @@ def report(snapshots, apps, catalog, dest, show_terminal=False, width=None, colo
                       finding.get("install_root"), finding.get("source"))
             lines.append("| " + " | ".join(html.escape(md_cell(value), quote=False) for value in values) + " |")
     else:
-        lines.append("No catalog actions identified in the collected evidence. See coverage by system below.")
+        lines.append(no_security_actions(records))
     lines += ["", "## Vendor release baseline", "", "| Application | Vendor release | Source |", "|---|---|---|"]
     for a in apps.values():
         lines.append("| " + " | ".join(map(md_cell, [a.get("display"), a.get("latest_release"), a.get("source")])) + " |")
@@ -1185,6 +1480,7 @@ def parser():
             q.add_argument("--systems", default=str(HERE / "systems.json"), help="private JSON file with explicit SSH aliases; default systems.json next to the tool")
             q.add_argument("--system", action="append", help="select configured system ID; repeat as needed")
             q.add_argument("--interactive", action="store_true", help="allow normal SSH authentication prompts")
+            q.add_argument("--login-shell", action="store_true", help="start the remote probe in a noninteractive Bash login shell for site PATH and module setup")
             q.add_argument("--host-timeout", type=int, default=300)
         else:
             q.add_argument("snapshots", nargs="+", help="snapshot.json files or report directories")
@@ -1192,16 +1488,33 @@ def parser():
     q.add_argument("before")
     q.add_argument("after")
     q.add_argument("--out", required=True, help="JSON file for observed changes")
+    q = sub.add_parser("check-config", help="validate the selected fleet entries offline and show the effective SSH settings")
+    q.add_argument("--systems", default=str(HERE / "systems.json"), help="path to the private JSON file")
+    q.add_argument("--system", action="append", help="system ID from that file; repeat as needed")
     return p
 
 
 def main():
     os.umask(0o077)
     if len(sys.argv) == 3 and sys.argv[1] == "_probe":
-        print(FRAME + json.dumps(collect(**json.loads(sys.argv[2])), separators=(",", ":")))
+        def progress(stage, module=""):
+            suffix = "\t" + module if len(module) <= 128 and NAME.fullmatch(module) else ""
+            print("\n" + STAGE + stage + suffix, flush=True)
+
+        progress("started")
+        if sys.version_info < (3, 9):
+            return 86
+        result = collect(**json.loads(sys.argv[2]), progress=progress)
+        print("\n" + FRAME + json.dumps(result, separators=(",", ":")), flush=True)
         return 0
     args = parser().parse_args()
     try:
+        if args.command == "check-config":
+            print(f"Systems file: {Path(args.systems).resolve()}")
+            for system, site in fleet_targets(args.systems, args.system):
+                local, route = fleet_route(system, site)
+                print(f"{system}  {route}  Python: {sys.executable if local else site.get('python', 'python3')}")
+            return 0
         if args.command == "diff":
             changes = diff(load_snapshots([args.before]), load_snapshots([args.after]))
             write_json(args.out, {"schema": SCHEMA, "changes": changes})
@@ -1216,16 +1529,23 @@ def main():
             if args.site:
                 snaps[0]["site"] = args.site
         elif args.command in ("collect", "fleet"):
-            config = read_json(args.systems)
-            systems = config["systems"]
-            defaults = config.get("defaults", {})
             snaps = []
-            for system in args.system or systems:
-                if not SYSTEM.fullmatch(system):
-                    raise ValueError("Invalid system ID")
-                print("Collecting " + system + "...", file=sys.stderr)
-                site = {**defaults, **systems[system]}
-                snapshot = remote(system, site, apps, args)
+            print(f"Systems file: {Path(args.systems).resolve()}", file=sys.stderr, flush=True)
+            for system, site in fleet_targets(args.systems, args.system):
+                local, route = fleet_route(system, site)
+                print(f"Collecting {system}... {route}", file=sys.stderr, flush=True)
+                if local:
+                    snapshot = collect(system, apps, site.get("module_init"), args.resolve, args.spider, args.module_timeout)
+                    snapshot["transport"] = "local"
+                else:
+                    snapshot = remote(system, site, apps, args)
+                detail = snapshot["status"]
+                if detail == "ok":
+                    visible = sum(r.get("availability") == "visible" for a in snapshot["applications"].values() for r in a["records"])
+                    detail = f"module discovery completed, {visible} matching visible module(s)"
+                    if "available_module_count" in snapshot:
+                        detail += f" out of {snapshot['available_module_count']} listed"
+                print(f"{system}: {detail}", file=sys.stderr, flush=True)
                 if site.get("site"):
                     snapshot["site"] = site["site"]
                 snaps.append(snapshot)

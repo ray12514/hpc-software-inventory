@@ -1,0 +1,130 @@
+import contextlib
+import io
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import inventory
+
+
+class SshProgressTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.ssh = self.root / "ssh"
+        self.args = inventory.parser().parse_args(["fleet", "--out", "unused"])
+        self.site = {"host": "test-alias", "python": sys.executable}
+        self.apps = {}
+
+    def remote(self, script, feedback=None, interpreter=sys.executable):
+        self.ssh.write_text("#!" + interpreter + "\n" + script)
+        self.ssh.chmod(0o755)
+        self.feedback = feedback if feedback is not None else io.StringIO()
+        with patch.dict(os.environ, {"PATH": str(self.root) + os.pathsep + os.environ["PATH"]}), \
+                contextlib.redirect_stderr(self.feedback):
+            return inventory.remote("fixture", self.site, self.apps, self.args)
+
+    def test_reports_collection_stage_when_remote_probe_stalls(self):
+        self.args.host_timeout = 1.5
+        result = self.remote(
+            "echo HPC_SOFTWARE_INVENTORY_STAGE:started\n"
+            "echo HPC_SOFTWARE_INVENTORY_STAGE:avail\n"
+            "exec sleep 10\n",
+            interpreter="/bin/sh",
+        )
+        self.assertEqual(result["status"], "remote_collection_timeout")
+        self.assertIn("Listing available modules", self.feedback.getvalue())
+
+    def test_feedback_arrives_before_listing_finishes_in_same_ssh_session(self):
+        acknowledgement = self.root / "progress-received"
+
+        class Feedback(io.StringIO):
+            def flush(self):
+                if "Listing available modules" in self.getvalue():
+                    acknowledgement.touch()
+                super().flush()
+
+        init = self.root / "site init's.sh"
+        init.write_text(f"""
+module() {{
+    case "$*" in
+        "-t avail")
+            for attempt in 1 2 3 4 5 6 7 8 9 10; do
+                [ -f '{acknowledgement}' ] && break
+                sleep .1
+            done
+            [ -f '{acknowledgement}' ] || return 2
+            printf '%s\\n' matlab/R2025a ;;
+        "show matlab"|"show matlab/R2025a"|"load matlab/R2025a") return 0 ;;
+        *) return 1 ;;
+    esac
+}}
+""")
+        self.site["module_init"] = str(init)
+        self.apps = {"matlab": inventory.read_json(inventory.HERE / "catalog.json")["applications"]["matlab"]}
+        self.args.interactive = True
+        self.args.resolve = True
+        self.args.login_shell = True
+        calls = self.root / "calls"
+        script = (
+            "import os, sys\n"
+            "from pathlib import Path\n"
+            f"with Path({str(calls)!r}).open('a') as f: print('call', file=f)\n"
+            "assert '-T' in sys.argv and 'BatchMode=no' in sys.argv and 'StrictHostKeyChecking=yes' in sys.argv\n"
+            "assert sys.argv[-1].startswith('bash -lc ')\n"
+            "print('banner-without-newline', end='', flush=True)\n"
+            "os.execl('/bin/sh', 'sh', '-c', sys.argv[-1])\n"
+        )
+        result = self.remote(script, Feedback())
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["transport"], "ssh")
+        self.assertEqual(calls.read_text().splitlines(), ["call"])
+        self.assertIn("Checking module load matlab/R2025a", self.feedback.getvalue())
+        self.assertNotIn("banner-without-newline", self.feedback.getvalue())
+
+    def test_ssh_error_and_progress_are_sanitized(self):
+        result = self.remote(
+            "import sys\n"
+            "assert 'BatchMode=yes' in sys.argv\n"
+            "print('HPC_SOFTWARE_INVENTORY_STAGE:bogus secret-fixture-token')\n"
+            "print('secret-fixture-token Permission denied (publickey)', file=sys.stderr)\n"
+            "sys.exit(255)\n"
+        )
+        self.assertEqual(result["status"], "ssh_authentication_failed")
+        self.assertIn("--interactive", self.feedback.getvalue())
+        self.assertNotIn("secret-fixture-token", self.feedback.getvalue() + json.dumps(result))
+
+    def test_startup_timeout_and_missing_remote_python_are_separate(self):
+        self.args.host_timeout = 0.5
+        result = self.remote("import time\ntime.sleep(10)\n")
+        self.assertEqual(result["status"], "ssh_startup_timeout")
+        self.args.host_timeout = 10
+        result = self.remote("import sys\nsys.exit(127)\n")
+        self.assertEqual(result["status"], "remote_python_unavailable")
+        self.assertIn("systems.json", self.feedback.getvalue())
+
+    def test_duplicate_frames_fail_instead_of_inventing_a_success(self):
+        payload = inventory.FRAME + json.dumps({"system": "fixture", "schema": inventory.SCHEMA,
+                                                "applications": {}, "status": "ok"})
+        result = self.remote(f"print({payload!r})\nprint({payload!r})\n")
+        self.assertEqual(result["status"], "invalid_remote_response")
+
+    def test_returns_remote_transport_even_when_module_init_failed(self):
+        payload = inventory.FRAME + json.dumps({"system": "fixture", "schema": inventory.SCHEMA,
+                                                "applications": {}, "status": "module_unavailable"})
+        result = self.remote(f"print({payload!r})\n")
+        self.assertEqual(result["status"], "module_unavailable")
+        self.assertEqual(result["transport"], "ssh")
+        self.assertIn("module_init in systems.json", self.feedback.getvalue())
+
+    def test_local_ssh_client_is_unavailable(self):
+        with patch.object(inventory.subprocess, "Popen", side_effect=FileNotFoundError):
+            result = self.remote("")
+        self.assertEqual(result["status"], "ssh_unavailable")
+        self.assertNotIn("transport", result)

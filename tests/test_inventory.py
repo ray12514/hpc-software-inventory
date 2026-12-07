@@ -345,7 +345,7 @@ EOF
     def test_ssh_username_handling(self):
         args = inv.parser().parse_args(["fleet", "--out", "unused"])
         for host, user, expected in [("fixture-host", "myuser", "myuser@fixture-host"), ("siteuser@fixture-host", "myuser", "siteuser@fixture-host")]:
-            with patch.object(inv.subprocess, "run", return_value=subprocess.CompletedProcess([], 1, "", "")) as run:
+            with patch.object(inv, "stream_ssh", return_value=(1, [], b"", "")) as run:
                 inv.remote("a", {"host": host, "username": user}, self.apps, args)
                 self.assertEqual(run.call_args.args[0][-2], expected)
 

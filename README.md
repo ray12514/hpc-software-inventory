@@ -90,34 +90,26 @@ that gateway, not from PuTTY on Windows itself.
 
 ```bash
 cd hpc-software-inventory
-cp systems.example.json systems.json
+cp -n systems.example.json systems.json
 ```
 
-Edit the private `systems.json` with your approved SSH aliases or full login hostnames. A common username can be set once under `defaults` and overridden per system. `site` is an optional descriptive report label; it does not change the connection. For example (replace placeholders):
+Start with one entry in your private `systems.json`. Replace `your-cluster-a-alias` with the destination you normally give SSH **on the gateway**. The key `cluster-a` is the ID you pass to `--system`.
 
 ```json
 {
-  "defaults": {"username": "your-login"},
   "systems": {
-    "cluster-a": {"host": "your-cluster-a-alias", "site": "your-site"},
-    "cluster-b": {"host": "your-cluster-b-alias"},
-    "cluster-c": {"host": "your-cluster-c-alias"},
-    "cluster-d": {"host": "your-cluster-d-alias"},
-    "cluster-e": {"host": "your-cluster-e-alias", "username": "your-other-login"}
+    "cluster-a": {"host": "your-cluster-a-alias"}
   }
 }
 ```
 
-If a host is already written as `user@hostname`, that user takes precedence. Omit the username (or set it to null for a site) to use the SSH configuration. Configured connection destinations, usernames and credentials are not recorded as report fields (observed paths can nevertheless contain identifying information). Each entry may specify optional `python` (e.g. `python3.9` or an absolute
-interpreter path) and `module_init` for a site with nonstandard initialization.
-Use your existing approved SSH configuration (including any required Kerberos,
-jump host or credential workflow). Verify connectivity and host keys through
-the normal approved SSH procedure before using the tool. It does not store
-credentials, forward agents, automate login prompts, or disable host-key
-validation.
+Add other entries as needed. The example uses the gateway's usual SSH username. To set a shared login, add `username` under `defaults`. A per-system username overrides that default, and a user written directly in `host` as `user@hostname` takes precedence. The optional `site` field is a report label. [Example configuration](systems.example.json)
 
 ```bash
-# Rehearse one configured destination.
+# Show where this ID will run before opening an SSH session.
+python3 inventory.py check-config --systems systems.json --system cluster-a
+
+# Collect from that destination.
 python3 inventory.py fleet --systems systems.json --system cluster-a \
     --out reports/cluster-a-first
 
@@ -126,17 +118,48 @@ python3 inventory.py fleet --systems systems.json --resolve \
     --out "reports/fleet-$(date +%Y%m%d-%H%M%S)"
 ```
 
-`fleet` and the original `collect` command are equivalent. If `systems.json` is beside the script, omit `--systems`. The inventory runs sequentially in the configured order, reads evidence only, and makes no software changes.
+`fleet` and `collect` accept the same options. By default they read `systems.json` beside the script. Supply `--systems /path/to/systems.json` to choose another file. Repeat `--system` to select several IDs, or omit it to visit all configured systems in order.
 
-For ordinary interactive authentication requests, add `--interactive`. Use
-normal site-approved authentication; if it requires a remote terminal or an
-interactive module setup, collect locally on that site instead. No remote
-checkout is needed for this mode: the controller streams the collector script
-to the remote Python interpreter over SSH. Connection and command timeouts
-are bounded (default 300 seconds per host and 30 seconds per module command;
-override with `--host-timeout` or `--module-timeout`). Hosts are sequential
-so the load on shared login nodes stays small and errors do not block
-other hosts.
+Both `check-config` and `fleet` show the chosen route on your terminal. For SSH entries, they show the configured destination and the hostname, user and port obtained from the local OpenSSH configuration when available. DNS lookup, host-key verification and authentication take place during the actual connection. Remote hosts need Python 3.9+ and Bash. Each host reports completion before the fleet advances.
+
+The default `"transport": "auto"` collects locally when the destination identifies this machine and account on a direct, standard-port connection. A cluster-wide alias can point at a login pool. When running on a member of that pool, you can explicitly set its entry to `{"transport": "local"}` in this gateway's configuration. A local entry always inventories the machine running the command. To exercise SSH even on the same machine, set `"transport": "ssh"` alongside `host`.
+
+### If the report shows zero visible modules
+
+Open the saved report on the gateway. This reads the snapshot offline.
+
+```bash
+python3 inventory.py terminal reports/cluster-a-first
+```
+
+Look at **Collection** and the module discovery details. A failed command leaves discovery incomplete. An empty listing means the collector saw no module entries in that session. A positive count with zero target matches means it saw modules but found no name for the selected application. The inventory recognizes product names in paths such as `math/matlab/R2025b`. For different site names, add the exact product name to `module_names` in a private catalog and pass `--catalog` during collection. A zero-module report provides no installations to assess for security actions. Older snapshots can lack the listing counts.
+
+1. In your usual login session **on the target**, compare `module -t avail` with `python3 inventory.py local --system cluster-a --out reports/local-check` if the checkout is available there. To see just likely matches, use `module -t avail 2>&1 | grep -Ei 'matlab|tecplot'`.
+2. If the login session shows the products, retry from the gateway with the target's Bash login startup and a hierarchy search:
+
+   ```bash
+   python3 inventory.py fleet --systems systems.json --system cluster-a \
+     --login-shell --spider --out reports/cluster-a-login
+   ```
+
+   `--login-shell` runs a noninteractive Bash login shell for the remote probe. For a site with a dedicated initialization script, set `module_init` in the host entry to the trusted **remote** Bash file that establishes the module paths. An explicit `module_init` is sourced even when a module function already exists.
+3. A hierarchy-only match identifies a module that needs a prerequisite or a different module environment. Establish that site-specific context and collect again. Once the module is visible, add `--resolve` to identify its executable and installation root.
+
+### If collection waits at “Collecting”
+
+1. **Check which machine is being inspected.** Run `check-config` above from the same checkout and gateway. If the file or ID cannot be found, correct the file path or use a key listed under `systems`. To inspect your current login session directly, run `python3 inventory.py local --system cluster-a --out reports/local-check`. Here `cluster-a` labels the report.
+2. **Test SSH and Python from the gateway.** In this example, substitute the destination and interpreter printed by `check-config`. It exercises the same noninteractive SSH options, a remote command without a terminal, and Python reading from standard input.
+
+   ```bash
+   printf '%s\n' 'import sys' 'print(sys.version)' | \
+     ssh -T -o ConnectTimeout=15 -o StrictHostKeyChecking=yes -o BatchMode=yes \
+     your-login@your-cluster-a-alias 'python3 -'
+   ```
+
+   A name-resolution or connection error points to the alias, route or jump-host setup on the gateway. For a host-key error, verify the fingerprint through the site's approved process. If the site requires a password or MFA prompt, retry from your interactive gateway session with `BatchMode=no` in the test and `--interactive` on `fleet`. A site requiring a remote terminal can use the local collection workflow in section 3.
+3. **Use the last stage to narrow the wait.** A timeout before the remote Python start message can include SSH connection, authentication, shell startup or interpreter startup. If Python is missing or too old, set the host's `python` field to an available interpreter, such as `"/opt/python/bin/python3"`. A timeout after the Python start message means collection began. If module discovery reports an unavailable module command, set `"module_init": "/path/to/site/modules-init.sh"` to the remote Bash initialization file. If a module operation runs slowly, try one ID with the default options before adding `--resolve` or `--spider`. The whole SSH session defaults to 300 seconds (`--host-timeout`), each module operation to 30 seconds (`--module-timeout`).
+
+For troubleshooting, share the last stage and completion status. Redact actual usernames, hostnames and private paths from any output you share.
 
 ## 3. If SSH between systems is restricted
 
@@ -358,9 +381,9 @@ The same collector works with any configured application. Add a record in
 }
 ```
 
-Module names are matched case-insensitively on the first slash-delimited
-component; no fuzzy matching. Nested application naming conventions may
-need a catalog extension. Supported comparisons are MATLAB release families,
+The collector matches exact product-name components case-insensitively,
+including categorized names such as `math/MATLAB/R2025b`. Add a site's alternate
+product name to `module_names` when needed. Supported comparisons are MATLAB release families,
 Tecplot year/release-number families, and plain dotted numeric releases.
 Unrecognized naming schemes and labels are reported as unknown rather than
 incorrectly sorted. Select only one application if desired:
