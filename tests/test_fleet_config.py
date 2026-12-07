@@ -3,6 +3,7 @@ import io
 import json
 from pathlib import Path
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -56,16 +57,50 @@ class FleetConfigTest(unittest.TestCase):
         self.assertEqual(status, 0)
         self.assertIn("Python: auto (selected on the remote host)", stdout)
 
+    @unittest.skipUnless(shutil.which("ssh"), "OpenSSH is unavailable")
+    def test_ssh_effective_policy_matches_gateway_config_or_strict_batch(self):
+        config = self.root / "ssh_config"
+        config.write_text("Host ask-first\n    StrictHostKeyChecking ask\n    BatchMode no\n"
+                          "Host site-managed\n    StrictHostKeyChecking yes\n    BatchMode yes\n")
+
+        def policy(host, options):
+            output = subprocess.check_output(["ssh", "-G", "-F", str(config), *options, host],
+                                             stderr=subprocess.DEVNULL, universal_newlines=True)
+            return {key: value for key, value in (line.split(None, 1) for line in output.splitlines() if " " in line)
+                    if key in {"stricthostkeychecking", "batchmode"}}
+
+        for host in ("ask-first", "site-managed"):
+            with self.subTest(host=host):
+                manual = policy(host, [])
+                self.assertEqual(set(manual), {"stricthostkeychecking", "batchmode"})
+                self.assertEqual(policy(host, inventory.ssh_options(interactive=True)), manual)
+                self.assertEqual(policy(host, inventory.ssh_options(interactive=False)), policy("site-managed", []))
+
+    def test_cli_uses_terminal_default_and_accepts_explicit_ssh_modes(self):
+        for command in ("fleet", "check-config"):
+            for tty, flags, interactive in ((True, [], True), (False, [], False),
+                                           (True, ["--batch"], False), (False, ["--interactive"], True)):
+                with self.subTest(command=command, tty=tty, flags=flags):
+                    with patch.object(sys.stdin, "isatty", return_value=tty), \
+                         patch.object(inventory, "inspect_fleet_route", wraps=inventory.inspect_fleet_route) as route, \
+                         patch.object(inventory, "remote", side_effect=lambda name, site, apps, args:
+                                      inventory.failed(name, "ssh_unavailable", apps)) as collect:
+                        self.cli(command, "--system", "b", *flags)
+                    self.assertIs(route.call_args[0][2], interactive)
+                    if command == "fleet":
+                        self.assertIs(collect.call_args[0][3].interactive, interactive)
+
     def test_offline_host_key_view_uses_actual_ssh_options_and_keeps_paths_intact(self):
         client = "/fixture/client tools/ssh"
         effective = ("hostname target.example\nuser own\nport 2222\nhostkeyalias installed-key\n"
                      "userknownhostsfile ~/.ssh/site data/%k ~/.ssh/second %h\n"
-                     "globalknownhostsfile /etc/ssh/site keys\nproxyjump protected-hop\n"
+                     "globalknownhostsfile /etc/ssh/site keys\nstricthostkeychecking true\nbatchmode yes\n"
+                     "proxyjump protected-hop\n"
                      "proxycommand protected-command and credentials\nknownhostscommand protected-helper\n"
                      "identityfile /private/identity\n")
         with patch.object(inventory.shutil, "which", return_value=client), \
              patch.object(inventory.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, effective)) as probe:
-            code, text, _ = self.cli("check-config", "--system", "b")
+            code, text, _ = self.cli("check-config", "--batch", "--system", "b")
         self.assertEqual(code, 0)
         self.assertEqual(probe.call_count, 1)
         self.assertEqual(probe.call_args[0][0], ["ssh", "-G", "-T", "-o", "ConnectTimeout=15",
@@ -77,9 +112,9 @@ class FleetConfigTest(unittest.TestCase):
             self.assertIn(item, text)
         for private in ("protected-", "/private/identity", "[target.example]:2222"):
             self.assertNotIn(private, text)
-        test_command = next(line.split("Strict SSH test: ", 1)[1] for line in text.splitlines() if "Strict SSH test:" in line)
+        test_command = next(line.split("SSH test: ", 1)[1] for line in text.splitlines() if "SSH test:" in line)
         self.assertEqual(shlex.split(test_command), [client, "-T", "-o", "ConnectTimeout=15",
-                         "-o", "StrictHostKeyChecking=yes", "-o", "BatchMode=no", "own@gateway-b", "true"])
+                         "-o", "StrictHostKeyChecking=yes", "-o", "BatchMode=yes", "own@gateway-b", "true"])
 
     def test_default_and_nonstandard_lookup_names_and_unprintable_paths(self):
         for port, lookup in (("22", "2001:db8::7"), ("2222", "[2001:db8::7]:2222")):
@@ -89,13 +124,25 @@ class FleetConfigTest(unittest.TestCase):
                      patch.object(inventory.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, effective)) as probe:
                     code, text, _ = self.cli("check-config", "--system", "b", "--interactive")
                 self.assertEqual(code, 0)
-                self.assertIn("BatchMode=no", probe.call_args[0][0])
+                self.assertFalse(any(key.startswith(("BatchMode=", "StrictHostKeyChecking="))
+                                     for key in probe.call_args[0][0]))
                 self.assertIn("HostKeyAlias: unset", text)
                 self.assertIn("Primary known_hosts lookup name: " + lookup + "\n", text)
                 self.assertIn("UserKnownHostsFile: unavailable", text)
                 self.assertNotIn("sensitive", text)
                 self.assertNotIn("\x1b", text)
-                self.assertNotIn("Strict SSH test:", text)
+                self.assertNotIn("SSH test:", text)
+
+    def test_interactive_replay_uses_effective_site_policy(self):
+        effective = "hostname hpc.test\nuser own\nport 22\nstricthostkeychecking ask\nbatchmode no\n"
+        with patch.object(inventory.shutil, "which", return_value="/fixture/ssh"), \
+             patch.object(inventory.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, effective)):
+            code, text, _ = self.cli("check-config", "--interactive", "--system", "b")
+        self.assertEqual(code, 0)
+        self.assertIn("StrictHostKeyChecking: ask", text)
+        self.assertIn("BatchMode: no", text)
+        command = next(line.split("SSH test: ", 1)[1] for line in text.splitlines() if "SSH test:" in line)
+        self.assertEqual(shlex.split(command), ["/fixture/ssh", "-T", "own@gateway-b", "true"])
 
     def test_fleet_debug_settings_print_once_and_stay_out_of_reports(self):
         effective = "hostname destination.invalid\nport 2200\nuser own\nuserknownhostsfile /fixture/private-host-store\n"
@@ -105,7 +152,8 @@ class FleetConfigTest(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertEqual(probe.call_count, 1)
         self.assertIn("LogLevel=DEBUG1", probe.call_args[0][0])
-        self.assertIn("BatchMode=no", probe.call_args[0][0])
+        self.assertFalse(any(key.startswith(("BatchMode=", "StrictHostKeyChecking="))
+                             for key in probe.call_args[0][0]))
         self.assertIn("/fixture/private-host-store", stderr)
         self.assertNotIn("/fixture/private-host-store", stdout)
         for report in (self.root / "out").iterdir():

@@ -837,8 +837,9 @@ def local_destination(host):
 
 
 def ssh_options(interactive=False, debug=False):
-    options = ["-T", "-o", "ConnectTimeout=15", "-o", "StrictHostKeyChecking=yes",
-               "-o", "BatchMode=no" if interactive else "BatchMode=yes"]
+    options = ["-T"]
+    if not interactive:
+        options += ["-o", "ConnectTimeout=15", "-o", "StrictHostKeyChecking=yes", "-o", "BatchMode=yes"]
     if debug:
         options += ["-o", "LogLevel=DEBUG1"]
     return options
@@ -853,7 +854,7 @@ def inspect_fleet_route(system, site, interactive=False, debug=False):
     options = ssh_options(interactive, debug)
     fields = {}
     settings = {"client": os.path.abspath(client) if client else None, "destination": destination,
-                "options": options, "fields": fields}
+                "options": options, "interactive": interactive, "fields": fields}
     try:
         run = subprocess.run(["ssh", "-G"] + options + [destination], stdin=subprocess.DEVNULL,
                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, universal_newlines=True,
@@ -863,7 +864,8 @@ def inspect_fleet_route(system, site, interactive=False, debug=False):
     if run is not None and run.returncode == 0:
         for line in run.stdout.split("\n"):
             key, _, value = line.partition(" ")
-            if key in {"hostname", "user", "port", "hostkeyalias", "userknownhostsfile", "globalknownhostsfile"}:
+            if key in {"hostname", "user", "port", "hostkeyalias", "userknownhostsfile", "globalknownhostsfile",
+                       "stricthostkeychecking", "batchmode"}:
                 # ssh -G can render a whole list on one line without quoting spaces inside paths.
                 fields[key] = value.rstrip("\r")
             elif key in {"proxyjump", "proxycommand", "knownhostscommand"}:
@@ -899,6 +901,8 @@ def print_ssh_settings(settings, local, stream):
     client = settings["client"]
     fields = settings["fields"]
     print("  Collector SSH options: " + " ".join(settings["options"]), file=stream)
+    for key, label in (("stricthostkeychecking", "StrictHostKeyChecking"), ("batchmode", "BatchMode")):
+        print(f"  {label}: " + terminal_text(fields.get(key), "unavailable from ssh -G"), file=stream)
     alias = fields.get("hostkeyalias")
     host = fields.get("hostname")
     port = fields.get("port", "")
@@ -916,8 +920,8 @@ def print_ssh_settings(settings, local, stream):
     else:
         print("  Effective host-key settings unavailable from ssh -G.", file=stream)
     if client and client.isprintable():
-        command = [client] + ssh_options(interactive=True) + [settings["destination"], "true"]
-        print("  Strict SSH test: " + " ".join(shlex.quote(token) for token in command), file=stream)
+        command = [client] + ssh_options(settings["interactive"]) + [settings["destination"], "true"]
+        print("  SSH test: " + " ".join(shlex.quote(token) for token in command), file=stream)
 
 
 def ssh_settings(system, site):
@@ -2013,6 +2017,15 @@ def validate_advisory(rule, scheme):
         raise ValueError("Unsupported advisory platform")
 
 
+def add_ssh_mode(parser):
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--interactive", dest="interactive", action="store_true",
+                      help="use your normal OpenSSH settings (default when stdin is a terminal)")
+    mode.add_argument("--batch", dest="interactive", action="store_false",
+                      help="require pretrusted host keys and suppress SSH prompts (default without a terminal)")
+    parser.set_defaults(interactive=sys.stdin.isatty())
+
+
 def parser():
     p = argparse.ArgumentParser(description=__doc__)
     sub = p.add_subparsers(dest="command")
@@ -2037,7 +2050,7 @@ def parser():
         elif name in ("collect", "fleet"):
             q.add_argument("--systems", default=str(HERE / "systems.json"), help="private JSON file with explicit SSH aliases; default systems.json next to the tool")
             q.add_argument("--system", action="append", help="select configured system ID; repeat as needed")
-            q.add_argument("--interactive", action="store_true", help="allow normal SSH authentication prompts")
+            add_ssh_mode(q)
             q.add_argument("--ssh-debug", action="store_true",
                            help="print bounded, filtered OpenSSH connection diagnostics to stderr")
             q.add_argument("--login-shell", action="store_true", help="start the remote probe in a noninteractive Bash login shell for site PATH and module setup")
@@ -2051,7 +2064,7 @@ def parser():
     q = sub.add_parser("check-config", help="validate the selected fleet entries offline and show the effective SSH settings")
     q.add_argument("--systems", default=str(HERE / "systems.json"), help="path to the private JSON file")
     q.add_argument("--system", action="append", help="system ID from that file; repeat as needed")
-    q.add_argument("--interactive", action="store_true", help="inspect the options used by fleet --interactive")
+    add_ssh_mode(q)
     return p
 
 

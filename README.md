@@ -120,6 +120,8 @@ python3 inventory.py fleet --systems systems.json --resolve \
 
 `fleet` and `collect` accept the same options. By default they read `systems.json` beside the script. Supply `--systems /path/to/systems.json` to choose another file. Repeat `--system` to select several IDs, or omit it to visit all configured systems in order.
 
+From a terminal on the gateway, run the ordinary `fleet` command. It starts the gateway's `ssh` executable as your account and uses your OpenSSH settings for the destination. OpenSSH can show its usual host-key, password, or MFA prompt. If it asks about a new server, verify the fingerprint through the site's trusted channel before accepting. For GitLab CI or cron, fleet automatically selects batch mode when standard input is not a terminal. Use `--batch` to request that mode explicitly. It requires a previously trusted host key and disables SSH prompts.
+
 Both `check-config` and `fleet` show the chosen route on your terminal. For SSH entries, they show the configured destination and the hostname, user and port obtained from the gateway's OpenSSH configuration when available. The actual connection tests DNS, host keys and authentication. Each host reports completion before the fleet advances.
 
 Keep your existing `defaults.username` and host entries. For SSH targets, omit `python` to let the collector check the remote command's `PATH`. For example, if `python3` is 3.6 and `python3.11` is available, it chooses 3.11. A host with only Python 3.6 can also run the collector. The fleet run prints the selected interpreter and version. To pin one, set `"python": "/opt/python/bin/python3.11"` in that host's entry. Even `"python": "python3"` is an explicit choice. Local collection uses the interpreter you used to start `inventory.py`.
@@ -150,11 +152,11 @@ Look at **Collection** and the module discovery details. A failed command leaves
 ### If collection waits at “Collecting”
 
 1. **Check which machine is being inspected.** Run `check-config` above from the same checkout and gateway. If the file or ID cannot be found, correct the file path or use a key listed under `systems`. To inspect your current login session directly, run `python3 inventory.py local --system cluster-a --out reports/local-check`. Here `cluster-a` labels the report.
-2. **Compare a manual login with the fleet connection.** The fleet run opens a remote command session with no remote terminal. By default SSH uses batch mode, which skips password and MFA prompts. From your gateway terminal, select one remote system and add `--interactive` if your normal login asks for a password, key passphrase or MFA. Add `--ssh-debug` to see which SSH settings and diagnostics apply to that run.
+2. **Compare a manual login with the fleet connection.** Fleet uses your local terminal for SSH prompts and opens a remote command session to run the inventory. To inspect a connection, select one system and add `--ssh-debug`.
 
    ```bash
    python3 inventory.py fleet --systems systems.json --system cluster-b \
-     --interactive --ssh-debug --out reports/cluster-b-ssh-test
+     --ssh-debug --out reports/cluster-b-ssh-test
    ```
 
    Read the SSH exit code and client diagnostic lines on the terminal. The tool filters verbose SSH output and keeps it out of the inventory reports. `Permission denied` indicates an authentication failure. If you see `Authenticated to` followed by an error requesting a remote command, SSH accepted the login and the failure occurred later. If the site requires a remote terminal for command execution, use local collection in section 3.
@@ -164,10 +166,10 @@ For troubleshooting, share the last stage and completion status. Redact actual u
 
 ### If manual SSH works and fleet reports a host-key failure
 
-Host keys identify the server. OpenSSH performs this check before it authenticates your account or starts remote Python. Fleet runs the `ssh` executable on the gateway's `PATH` and requests `StrictHostKeyChecking=yes` for the destination, including with `--interactive`. A login shell can have an `ssh` alias or function that selects a different executable, configuration file, or jump host. A manual login that prompts for first-use trust can also behave differently. [OpenSSH host-key checking](https://man.openbsd.org/ssh_config#StrictHostKeyChecking)
+Host keys identify the server. OpenSSH checks them before it authenticates your account or starts remote Python. During a terminal run (or with `--interactive`), the gateway's SSH configuration determines how to verify the host key. A shell alias or function named `ssh` can select a different executable or configuration file than the executable on the gateway's `PATH`. [OpenSSH host-key checking](https://man.openbsd.org/ssh_config#StrictHostKeyChecking)
 
 1. From **the same gateway shell and account** where manual SSH works, run `type -a ssh` and `python3 inventory.py check-config --interactive --systems systems.json --system cluster-b`. Compare the executable, destination spelling, host-key lookup name, known-hosts files and proxy settings. Enter your usual OpenSSH **host alias** in `systems.json` if your working command uses one. An alias and a full hostname can select different configuration even when they reach the same address. With a jump host, check the name in the terminal warning. The jump host can report the key failure while the destination reports only a closed connection.
-2. Run the printed **strict SSH test** from that shell. It runs the remote command `true`. An exit code of zero means that client accepted the server identity, authenticated and executed a command. If the test works, rerun the single-host inventory with `--interactive --ssh-debug` and compare the last stage.
+2. Run the printed **SSH test** from that shell. It uses the selected mode and runs the remote command `true`. An exit code of zero means the client connected, authenticated and executed a command. If the test works, rerun the single-host inventory with `--ssh-debug` and compare the last stage.
 3. Interpret the reported reason before changing a trust record.
 
    | Result | Next step |

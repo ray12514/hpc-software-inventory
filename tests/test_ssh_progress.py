@@ -19,7 +19,7 @@ class SshProgressTest(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
         self.ssh = self.root / "ssh"
-        self.args = inventory.parser().parse_args(["fleet", "--out", "unused"])
+        self.args = inventory.parser().parse_args(["fleet", "--batch", "--out", "unused"])
         self.site = {"host": "test-alias", "python": sys.executable}
         self.apps = {}
 
@@ -77,7 +77,8 @@ module() {{
             "import os, sys\n"
             "from pathlib import Path\n"
             f"with Path({str(calls)!r}).open('a') as f: print('call', file=f)\n"
-            "assert '-T' in sys.argv and 'BatchMode=no' in sys.argv and 'StrictHostKeyChecking=yes' in sys.argv\n"
+            "assert '-T' in sys.argv\n"
+            "assert not any(arg.startswith(('BatchMode=', 'StrictHostKeyChecking=')) for arg in sys.argv)\n"
             "assert sys.argv[-1].startswith('bash -lc ')\n"
             "print('banner-without-newline', end='', flush=True)\n"
             "os.execl('/bin/sh', 'sh', '-c', sys.argv[-1])\n"
@@ -109,7 +110,7 @@ module() {{
         self.assertNotIn("login.cluster.test", json.dumps(result))
 
     def test_debug_displays_selected_openssh_lines_and_omits_private_output(self):
-        self.args = inventory.parser().parse_args(["fleet", "--out", "unused", "--ssh-debug"])
+        self.args = inventory.parser().parse_args(["fleet", "--batch", "--out", "unused", "--ssh-debug"])
         details = [
             "debug1: Connecting to Login.Centre.test [192.0.2.5] port 2222.",
             "debug1: Authentications that can continue: publickey,keyboard-interactive",
@@ -143,7 +144,7 @@ module() {{
         script = (
             "import os, stat, sys\n"
             "from pathlib import Path\n"
-            "assert 'BatchMode=no' in sys.argv and 'LogLevel=DEBUG1' in sys.argv\n"
+            "assert 'LogLevel=DEBUG1' in sys.argv\n"
             "path = Path(sys.argv[sys.argv.index('-E') + 1])\n"
             "assert stat.S_ISFIFO(path.stat().st_mode)\n"
             "with path.open('w') as stream: print('debug1: Next authentication method: keyboard-interactive', file=stream)\n"
@@ -190,7 +191,7 @@ module() {{
     def test_interactive_host_key_revoked_uses_client_log_without_debug(self):
         script = (
             "import sys\n"
-            "assert 'BatchMode=no' in sys.argv and 'LogLevel=DEBUG1' not in sys.argv\n"
+            "assert 'LogLevel=DEBUG1' not in sys.argv\n"
             "with open(sys.argv[sys.argv.index('-E') + 1], 'w') as log:\n"
             "    print('The RSA host key for node.test is marked as revoked.', file=log)\n"
             "    print('Host key verification failed.', file=log)\n"
@@ -228,7 +229,7 @@ module() {{
                                                 "status": "ok", "applications": {}})
         script = ("import sys\n"
                   "assert '-E' not in sys.argv and 'LogLevel=DEBUG1' not in sys.argv\n"
-                  "assert 'StrictHostKeyChecking=yes' in sys.argv and 'BatchMode=no' in sys.argv\n"
+                  "assert not any(arg.startswith(('BatchMode=', 'StrictHostKeyChecking=')) for arg in sys.argv)\n"
                   f"print({payload!r})\n")
         with patch.object(inventory.os, "mkfifo", side_effect=PermissionError):
             result = self.remote(script)
