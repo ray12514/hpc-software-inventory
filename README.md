@@ -7,8 +7,7 @@ Fleet collection uses the gateway's OpenSSH client to stream the collector to ea
 ## Quick start: pull and run on an HPC system
 
 On each system, use your normal approved network access and log in
-through your usual SSH/PuTTY session. The public repo can be cloned over HTTPS without GitHub credentials; use only your site's approved connectivity and transfer processes. No installation or Python environment
-creation is required.
+through your usual SSH/PuTTY session. The public repo can be cloned over HTTPS without GitHub credentials; use only your site's approved connectivity and transfer processes. The collector uses the Python standard library. Package CVE matching also needs a site-provided Grype executable and database on each collecting host.
 
 **If you already have the checkout on its main branch:**
 
@@ -24,7 +23,15 @@ git clone https://github.com/ray12514/hpc-software-inventory.git
 cd hpc-software-inventory
 ```
 
-Confirm that Python 3.6 or newer is available and that your usual site
+With your existing `systems.json`, run the whole fleet from the gateway:
+
+```bash
+python3 inventory.py fleet --systems systems.json --out reports/fleet
+```
+
+Read the findings on screen or open **Security actions** in `reports/fleet/report.md` for the manager report. The same run writes plain text, HTML, CSV and JSON to that directory. To select just Radar, add `--system radar` if `radar` is its configured ID. Section 2 explains how to configure a new fleet.
+
+For a standalone local inspection, confirm that Python 3.6 or newer is available and that your usual site
 module environment is initialized. Replace `cluster-a` with the system ID
 you are testing (for example, `cluster-b`, `cluster-c`, `cluster-d`, or `cluster-e`).
 
@@ -35,7 +42,7 @@ cat reports/cluster-a/report.txt
 ```
 
 If you want to inspect only one application, add `--app matlab` or
-`--app tecplot`. For show-only collection (no module loading), omit
+`--app tecplot`. For show-only collection with `local`, omit
 `--resolve`. Preserve the generated snapshot if you plan to compare it
 against another system or a later installation.
 
@@ -114,15 +121,17 @@ python3 inventory.py fleet --systems systems.json --system cluster-a \
     --out reports/cluster-a-first
 
 # Once all aliases work, collect from the explicit list sequentially.
-python3 inventory.py fleet --systems systems.json --resolve \
+python3 inventory.py fleet --systems systems.json \
     --out "reports/fleet-$(date +%Y%m%d-%H%M%S)"
 ```
 
 `fleet` and `collect` accept the same options. By default they read `systems.json` beside the script. Supply `--systems /path/to/systems.json` to choose another file. Repeat `--system` to select several IDs, or omit it to visit all configured systems in order.
 
+On each host, a standard fleet run loads each visible application module in an isolated shell, inspects native files under the discovered installation roots, and attempts an offline package advisory scan with the site's Grype installation. Check coverage in the report if a root, file, scanner or database is unavailable. Use `--discovery-only` for a lightweight fleet run that skips module loads, bundled-file inventory and package scans. Existing explicit security flags still work. The standalone `local` command retains its opt-in checks.
+
 From a terminal on the gateway, run the ordinary `fleet` command. It starts the gateway's `ssh` executable as your account and uses your OpenSSH settings for the destination. OpenSSH can show its usual host-key, password, or MFA prompt. If it asks about a new server, verify the fingerprint through the site's trusted channel before accepting. For GitLab CI or cron, fleet automatically selects batch mode when standard input is not a terminal. Use `--batch` to request that mode explicitly. It requires a previously trusted host key and disables SSH prompts.
 
-For SSH targets, fleet starts a noninteractive Bash login shell by default. It reads the target's Bash login profiles once before selecting Python. Module discovery, `module show` and optional loads inherit the resulting environment. This supports site-configured module systems, including Tcl Environment Modules on Cray. Cray sites can choose their own default module sets and search directories. [HPE system module environment setup](https://cpe.ext.hpe.com/docs/24.11/craype/setup_mod_env.html)
+For SSH targets, fleet starts a noninteractive Bash login shell by default. It reads the target's Bash login profiles once before selecting Python. Module discovery, `module show` and module loads inherit the resulting environment. This supports site-configured module systems, including Tcl Environment Modules on Cray. Cray sites can choose their own default module sets and search directories. [HPE system module environment setup](https://cpe.ext.hpe.com/docs/24.11/craype/setup_mod_env.html)
 
 If a site requires the previous plain remote command, set `"login_shell": false` in that system's entry in `systems.json`. For a single run, `--no-login-shell` forces the plain command and `--login-shell` forces Bash login startup for the selected SSH targets.
 
@@ -151,7 +160,7 @@ Check the collection status, the detected module system and its `MODULEPATH` dir
    ```
 
 2. If the manual login shows additional application directories, check where that site sets them. A profile can reserve setup for interactive shells or put it in a different login shell's startup file. In the affected entry of `systems.json`, set `module_init` to the trusted **remote Bash script** that selects the site's module system and establishes its application paths. Fleet sources this file before each module operation. Rerun the same fleet command.
-3. If the paths agree, check the actual product names. The inventory recognizes names such as `math/matlab/R2025b`. For a different spelling, add the site's product name to `module_names` in a private catalog and pass `--catalog`. If the site exposes applications only through a programming environment, use its documented setup. On a system with hierarchy search, add `--spider` to find hierarchy-only records. Once the module is visible, `--resolve` checks its executable and installation root.
+3. If the paths agree, check the actual product names. The inventory recognizes names such as `math/matlab/R2025b`. For a different spelling, add the site's product name to `module_names` in a private catalog and pass `--catalog`. If the site exposes applications only through a programming environment, use its documented setup. On a system with hierarchy search, add `--spider` to find hierarchy-only records. The standard fleet run checks the executable and installation root of each visible module.
 
 ### If collection waits at “Collecting”
 
@@ -164,7 +173,7 @@ Check the collection status, the detected module system and its `MODULEPATH` dir
    ```
 
    Read the SSH exit code and client diagnostic lines on the terminal. The tool filters verbose SSH output and keeps it out of the inventory reports. `Permission denied` indicates an authentication failure. If you see `Authenticated to` followed by an error requesting a remote command, SSH accepted the login and the failure occurred later. If the site requires a remote terminal for command execution, use local collection in section 3.
-3. **Use the last stage to narrow the wait.** A timeout before the remote Python start message can include SSH connection, authentication, shell startup or interpreter startup. If the login profile leaves Python outside `PATH`, set the host's `python` field to its absolute path. A timeout after the Python start message means collection began. If module discovery reports an unavailable module command, set `"module_init": "/path/to/site/modules-init.sh"` to the remote Bash initialization file. If a module operation runs slowly, try one ID with the default options before adding `--resolve` or `--spider`. The whole SSH session defaults to 300 seconds (`--host-timeout`), each module operation to 30 seconds (`--module-timeout`).
+3. **Use the last stage to narrow the wait.** A timeout before the remote Python start message can include SSH connection, authentication, shell startup or interpreter startup. If the login profile leaves Python outside `PATH`, set the host's `python` field to its absolute path. A timeout after the Python start message means collection began. If module discovery reports an unavailable module command, set `"module_init": "/path/to/site/modules-init.sh"` to the remote Bash initialization file. For a slow run, check the last stage on one system. By default SSH allows at least 300 seconds between recognized new collection stages or modules. Repeated output does not extend the deadline. The automatic limit for the whole host is two hours, or longer if a configured stage needs more time. An explicit `--host-timeout` sets a hard deadline for the whole session. Individual module operations default to 30 seconds (`--module-timeout`).
 
 For troubleshooting, share the last stage and completion status. Redact actual usernames, hostnames and private paths from any output you share.
 
@@ -234,7 +243,8 @@ Each output directory contains:
 | --- | --- |
 | `report.txt` | Primary terminal-first report; plain text, including symbolic-link targets and application/module paths |
 | `report.html` | Standalone, browser-friendly report with summary cards, cross-system review, release/update comparisons and expandable paths; no external assets |
-| `report.md` | Markdown system-by-application overview and module detail |
+| `report.md` | Manager-readable security actions, maintenance and release comparisons, and evidence by system and module |
+| `bundled-libraries.csv` | Native libraries and ELF consumers by installation, with observed paths and available FFmpeg fingerprints |
 | `inventory.csv` | One row per advertised module; paths, alias targets, product version/update metadata and status, filterable in a spreadsheet |
 | `assessment.json` | Computed system review and rows with release, update, build, and security findings including source, action and confirmed root when available |
 | `snapshot.json` | Raw structured evidence, comparator catalog, full path/symlink and file fingerprint records |
@@ -292,7 +302,7 @@ For a linked installation, read **Security actions** in `report.md`. Each findin
 
 The Simulink evidence identifies the standard library the collector checked (`toolbox/simulink/blocks/library/simulink.slx`) and the result. A dangling link, a loop, an unreadable library, or a target outside the release directory requires verification. The collector inspects paths described by the module environment and the expected library location. The finding identifies an installed version covered by the advisory. Determining whether a user opened a malicious model requires separate evidence.
 
-Run a fresh `fleet --resolve` collection to capture the link chain on each system. Regenerating a report from an older snapshot can show any paths or leaf link targets it recorded. Intermediate links that the old collector skipped require a fresh collection.
+Run a fresh `fleet` collection to capture the link chain on each system. Regenerating a report from an older snapshot can show any paths or leaf link targets it recorded. Intermediate links that the old collector skipped require a fresh collection.
 
 | Report status | How to use it |
 | --- | --- |
@@ -306,7 +316,9 @@ layout. An absent or unreadable marker leaves component presence unknown. A full
 vulnerability scanner can also examine bundled third-party libraries and installations
 outside the module tree.
 
-For a fleet offering Simulink with MATLAB R2024a, R2025b or R2026a, all three Simulink releases are within the published range. Offer the matching R2026b MATLAB and Simulink products together in a separate installation. An older installation that still offers affected Simulink remains in scope even if a module defaults to R2026b. The CVE names Simulink. Retiring an entire older MATLAB installation is a separate site decision. [CVE-2026-105043](https://nvd.nist.gov/vuln/detail/CVE-2026-105043) · [MathWorks release matching](https://www.mathworks.com/matlabcentral/answers/99276-can-i-install-the-toolboxes-of-one-release-of-matlab-with-another-release) · [Install a new MATLAB release](https://www.mathworks.com/help/install/ug/get-new-matlab-release.html)
+For a fleet offering Simulink with MATLAB R2024a, R2025b or R2026a, all three Simulink releases are within the published range. For workflows that use Simulink, offer matching MATLAB and Simulink products at R2026b or later in a separate installation. An older installation that still offers affected Simulink remains in scope even if a module defaults to R2026b. The CVE names Simulink. Retiring an entire older MATLAB installation is a separate site decision. [CVE-2026-105043](https://nvd.nist.gov/vuln/detail/CVE-2026-105043) · [MathWorks release matching](https://www.mathworks.com/matlabcentral/answers/99276-can-i-install-the-toolboxes-of-one-release-of-matlab-with-another-release) · [Install a new MATLAB release](https://www.mathworks.com/help/install/ug/get-new-matlab-release.html)
+
+If users need an older MATLAB release without Simulink, install that release into a fresh directory and select MATLAB and the toolboxes their workflows need. Leave out Simulink and review the installer's product dependency messages. Check the installed product selection and test those workflows before switching the module. Confirm that the affected Simulink installation is no longer accessible before closing its finding. A missing marker in the new inventory leaves component presence unverified. Record the verified product selection alongside that result. [MathWorks installation guide, Select Products](https://www.mathworks.com/help/pdf_doc/install/install_guide.pdf#page=24)
 
 To report a site retirement decision, copy `catalog.json` to a private location and
 append a rule under `applications.matlab.advisories`. Specify an `id`, a `source`
@@ -322,16 +334,9 @@ can be filtered by product, release and the **Security Issue** type. [MathWorks 
 
 ### Tecplot and MATLAB bundled FFmpeg
 
-Run an explicit file scan when you need to check vendor bundles or a site's FFmpeg replacement. This example selects Tecplot and MATLAB and captures the environment after loading each visible module.
+The standard fleet run inspects the files under each discovered Tecplot and MATLAB installation root. For an FFmpeg replacement copied into the original directory, check the component path, resolved target and SHA-256 in the same report. You do not need to supply the `.so` name. Two releases or sites can have the same filename and SONAME but different file contents. Compare each observed digest to the approved or affected build for that file. A symlink pointing outside the product tree is recorded for review.
 
-```bash
-python3 inventory.py fleet --systems systems.json --app tecplot --app matlab \
-    --resolve --bundled-libs --out reports/fleet-ffmpeg
-```
-
-For each site and module, compare the reported component's install path, resolved target and SHA-256 with the replacement your site deployed. Two sites can have the same module label and different files. A symlink pointing outside the product tree identifies an external target for review. A recorded FFmpeg dependency can be relevant to either product. The Simulink advisory above addresses model handling separately.
-
-`bundled-libraries.csv` lists native library files and ELF consumers by system, module and physical installation. An optional `version_hint` identifies an FFmpeg helper whose binary contains a recognizable release banner. Check `snapshot.json` for skipped paths and scan limits. Each file scan and optional package scan defaults to 60 seconds per installation. For large releases, increase `--bundle-timeout` and allow enough `--host-timeout` for all selected releases on each system.
+`bundled-libraries.csv` lists native library files and ELF consumers by system, module and physical installation. For each file, read `package_evidence_status` to see whether the package scanner tied it to versioned package evidence, and `versioned_packages` for the identified names and versions. A package identified elsewhere in the same installation leaves an unmapped `.so` unassessed. An optional `version_hint` identifies an FFmpeg helper whose binary contains a recognizable release banner. Check `snapshot.json` for skipped paths and scan limits. If the report shows a scan deadline was reached, adjust `--bundle-timeout` for those installations.
 
 On Linux, `NEEDED` names the shared libraries requested by an ELF file. `RPATH` and `RUNPATH` describe embedded search paths. A successful load check records the exported `LD_LIBRARY_PATH` directories in order, including paths the module added. An external directory from this list is a possible lookup location. For a direct dependency in a normal glibc process, an applicable old-style `RPATH` can take precedence over `LD_LIBRARY_PATH`, while `RUNPATH` follows it. A launcher's changes, runtime plugin selection and the loader cache can affect the actual file used. The inventory reads static evidence. [Linux dynamic loader search rules](https://man7.org/linux/man-pages/man8/ld.so.8.html)
 
@@ -341,13 +346,14 @@ For a reviewed site finding, set `ffmpeg_policy` under the relevant application 
 
 ### Other packaged-component CVEs
 
-Use `--component-cves` to add a read-only package vulnerability check for both products. This option includes the bundled library inventory. On each collecting host, provide the site's Grype executable on `PATH` and a current, pre-provisioned Grype database. For a nondefault database location, export `GRYPE_DB_CACHE_DIR` in the remote login environment. The scanner runs locally against each observed installation root, with database updates, application update checks and external lookups disabled. A gateway-only database cannot serve the other hosts automatically. [Grype directory scan](https://oss.anchore.com/docs/reference/grype/cli/) · [Database configuration](https://oss.anchore.com/docs/reference/grype/configuration/)
+The standard fleet run attempts a read-only package advisory check of both products in addition to the native file inventory. On each collecting host, provide the site's Grype executable on `PATH` and a current, pre-provisioned Grype database. For a nondefault database location, export `GRYPE_DB_CACHE_DIR` in the remote login environment. The scanner runs locally against each observed installation root, with database updates, application update checks and external lookups disabled. A gateway-only database cannot serve the other hosts automatically. [Grype directory scan](https://oss.anchore.com/docs/reference/grype/cli/) · [Database configuration](https://oss.anchore.com/docs/reference/grype/configuration/)
 
 ```bash
-python3 inventory.py fleet --systems systems.json --resolve --component-cves --out reports/fleet-security
+# Equivalent security collection for the standalone local command
+python3 inventory.py local --system radar --resolve --component-cves --out reports/radar
 ```
 
-Open **Security actions** in `report.md` for totals and **Packaged-component advisory candidates** for the module, root, identified package count, scanner version and database build date. Candidate details give the package version, advisory ID, severity, fixes and package evidence locations when supplied. A candidate needs review against the vendor build, backports and affected functionality. Zero identified packages, zero matches among identified packages, scanner failures and incomplete scans have separate results. Embedded code and proprietary components without identifiable metadata can remain uncovered. The Markdown shows up to 20 matches per root and `snapshot.json` retains up to 250, with omission counts. Each temporary output file is limited to 32 MiB. A failed or oversized scan leaves coverage open.
+Open **Security actions** in `report.md` for totals and **Packaged-component advisory candidates** for the module, root, identified package count, scanner version and database build date. Candidate details give the package version, advisory ID, severity, fixes and package evidence locations when supplied. A candidate needs review against the vendor build, backports and affected functionality. Zero identified packages, zero matches among identified packages, scanner failures and incomplete scans have separate results. Embedded code and proprietary components without identifiable metadata can remain uncovered. The terminal and plain-text reports show the host, installation root, coverage gaps and up to five advisory candidates per root. The Markdown shows up to 20 matches per root and `snapshot.json` retains up to 250, with omission counts. Each temporary output file is limited to 32 MiB. A failed or oversized scan leaves coverage open. For a release decision, reconcile unidentified files and incomplete scans with the vendor's component inventory, published advisories and your site's ACAS findings.
 
 ### Release vs. maintenance updates
 
@@ -417,12 +423,7 @@ fields to detect those changes. The diff distinguishes newly listed modules,
 no-longer-listed modules, changed evidence, incomplete inspections, and
 unchanged observed evidence.
 
-Modulefiles and other regular files up to 2 MiB are hashed; larger executable
-files have size/mtime/path recorded instead. Root paths and symlink targets
-are compared, not full tree contents. Thus this is a change indicator, not
-an integrity scan: no observed change does not guarantee the binaries,
-dependencies, or patches are identical. An unreachable system is never
-reported as having removed modules.
+The snapshot diff uses hashes for modulefiles and other regular files up to 2 MiB and records size, mtime and path for larger executables. For an in-place FFmpeg replacement, the diff lists the old and new SHA-256 when both scans observed the same path under the same installation root. `bundled_hash_comparison` shows how many paths had hashes in both scans. Missing hashes leave the file's change status unknown. The overall comparison covers the recorded paths, symlinks and metadata. An unreachable system produces a collection failure.
 
 ## 6. Add another application
 
@@ -459,7 +460,7 @@ target and document its provenance, rather than silently altering vendor data.
 
 Use the standalone
 `hpc-software-inventory` checkout on a connected site and update it with
-`git pull --ff-only`. There is no setup step. Alternatively transfer
+`git pull --ff-only`. The inventory itself has no build or Python package installation step. Alternatively transfer
 `inventory.py`, `catalog.json`, `systems.example.json`, and this README
 through an approved process to an offline system; no build is needed.
 

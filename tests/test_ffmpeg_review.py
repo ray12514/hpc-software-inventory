@@ -84,7 +84,7 @@ class FfmpegReviewTest(unittest.TestCase):
         self.assertEqual((report["status"], report["file_status"]), ("review_required", "approved_files"))
         finding, = findings
         self.assertEqual(finding["id"], "FFMPEG-LOADER")
-        self.assertIn("--resolve", finding["action"])
+        self.assertIn("Rerun the fleet command", finding["action"])
         self.assertIn("/site/other/libavcodec.so.60", str(inventory.security_path_fields(finding)))
         record["resolution"] = {"status": "ok", "ld_library_path": []}
         reference["candidates"] = []
@@ -111,7 +111,7 @@ class FfmpegReviewTest(unittest.TestCase):
             out = Path(directory)
             inventory.report([snap], {"tecplot": self.app}, self.catalog, out)
             text = (out / "report.md").read_text()
-            for needle in (item["path"], item["sha256"], old["module"], "--bundled-libs", "HPC maintenance ticket"):
+            for needle in (item["path"], item["sha256"], old["module"], "fleet command", "HPC maintenance ticket"):
                 self.assertIn(needle, text)
             first, second = json.loads((out / "assessment.json").read_text())["records"]
             self.assertEqual((first["security_status"], second["security_status"]), ("affected", "review_required"))

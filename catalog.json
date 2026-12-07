@@ -29,7 +29,7 @@
           "id": "CVE-2026-105043",
           "component": "simulink",
           "before_release": "R2026b",
-          "action": "Move Simulink workloads to a separate installation of matching MATLAB and Simulink R2026b or later. Use only trusted models on this affected installation until migration. Review continued access to this older Simulink copy under site policy.",
+          "action": "Move Simulink workloads to a separate installation of matching MATLAB and Simulink R2026b or later. For users who need the older MATLAB release without Simulink, install it in a clean directory with only toolboxes that work without Simulink. Verify the installed products and workflows, then restrict or retire access to the affected copy under site policy. Use only trusted models on the affected installation until migration.",
           "source": "https://nvd.nist.gov/vuln/detail/cve-2026-105043"
         }
       ],

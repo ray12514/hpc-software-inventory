@@ -28,6 +28,8 @@ SCHEMA = 1
 FRAME = "HPC_SOFTWARE_INVENTORY_JSON:"
 STAGE = "HPC_SOFTWARE_INVENTORY_STAGE:"
 PYTHON_INFO = "HPC_SOFTWARE_INVENTORY_PYTHON:"
+SSH_IDLE_SECONDS = 300
+SSH_MAX_SECONDS = 7200
 PROBE_STAGES = {"started": "Remote Python started", "avail": "Listing available modules",
                 "spider": "Checking the module hierarchy", "show": "Reading module definition",
                 "load": "Checking module load", "libraries": "Inspecting bundled libraries",
@@ -553,7 +555,42 @@ GRYPE_OUTPUT_LIMIT = 32 * 1024 * 1024
 GRYPE_MATCH_LIMIT = 250
 
 
-def parse_grype_report(report, bom):
+def native_package_evidence(root, files, components):
+    """Join a directory SBOM's exact package evidence locations to observed native files."""
+    targets = {}
+    for item in files:
+        if item.get("status") != "observed":
+            continue
+        for path in (item["path"], item["realpath"]):
+            relative = os.path.relpath(path, root)
+            if ".." not in relative.split(os.sep):
+                targets[relative] = item["realpath"]
+    packages = {}
+    for component in components:
+        if component["type"] == "file":
+            continue
+        name, version = component.get("name"), component.get("version")
+        if not all(isinstance(s, str) and 0 < len(s) <= 256 and s.isprintable()
+                   and s.strip().lower() not in ("", "unknown", "noassertion", "none", "n/a")
+                   for s in (name, version)):
+            continue
+        properties = component.get("properties") or []
+        locations = [p.get("value") for p in properties if re.fullmatch(r"syft:location:\d+:path", p.get("name", ""))]
+        evidence = component.get("evidence") or {}
+        locations.extend(o.get("location") for o in evidence.get("occurrences") or [])
+        for location in locations:
+            if not isinstance(location, str) or ".." in location.split("/"):
+                continue
+            target = targets.get(os.path.normpath(location.lstrip("/")))
+            if target:
+                owners = packages.setdefault(target, [])
+                identity = {"name": name, "version": version}
+                if len(owners) < 8 and identity not in owners:
+                    owners.append(identity)
+    return {"observed_files": len(set(targets.values())), "packages_by_realpath": packages}
+
+
+def parse_grype_report(report, bom, root=None, files=None):
     """Extract bounded evidence. The Grype match document omits unaffected packages."""
     def text_field(value, limit=256):
         return value if isinstance(value, str) and value.isprintable() and len(value) <= limit else ""
@@ -597,12 +634,15 @@ def parse_grype_report(report, bom):
         status = "database_unavailable"
     elif provenance.get("provider_count") == 0:
         status = "database_empty"
-    return {"status": status, "scanner": "Grype", "scanner_version": text_field(descriptor.get("version")),
-            "database": provenance, "identified_components": package_count, "match_count": len(matches),
-            "omitted_matches": len(matches) - len(rows), "matches": rows}
+    result = {"status": status, "scanner": "Grype", "scanner_version": text_field(descriptor.get("version")),
+              "database": provenance, "identified_components": package_count, "match_count": len(matches),
+              "omitted_matches": len(matches) - len(rows), "matches": rows}
+    if files is not None:
+        result["native_file_evidence"] = native_package_evidence(root, files, components)
+    return result
 
 
-def scan_component_cves(root, timeout):
+def scan_component_cves(root, timeout, files=None):
     """Match packages in a validated product directory against the local Grype database."""
     import signal
     try:
@@ -674,7 +714,7 @@ def scan_component_cves(root, timeout):
                         status = "database_unavailable"
                 else:
                     status = "invalid_output"
-                    return parse_grype_report(read_json(outputs[0]), read_json(outputs[1]))
+                    return parse_grype_report(read_json(outputs[0]), read_json(outputs[1]), root, files)
     except (OSError, subprocess.SubprocessError, KeyError, TypeError, AttributeError, ValueError, RecursionError):
         pass
     return {"status": status, "scanner": "Grype"}
@@ -1091,13 +1131,16 @@ def collect(system, applications, module_init="", resolve=False, spider=False, t
                 if progress:
                     progress("libraries", name)
                 scans = []
-                for root in product_bundle_roots(item, app):
+                for root_index, root in enumerate(product_bundle_roots(item, app), 1):
                     if root not in scanned_roots:
+                        suffix = "/" + str(root_index) if root_index > 1 else ""
+                        if progress and suffix:
+                            progress("libraries" + suffix, name)
                         scan = scan_bundled_libraries(root, timeout=bundle_timeout)
                         if component_cves and scan["status"] in ("complete", "partial"):
                             if progress:
-                                progress("component_cves", name)
-                            scan["component_cves"] = scan_component_cves(scan["root"], bundle_timeout)
+                                progress("component_cves" + suffix, name)
+                            scan["component_cves"] = scan_component_cves(scan["root"], bundle_timeout, scan["files"])
                         scanned_roots[root] = scan
                     scans.append(scanned_roots[root])
                 item["bundled_libraries"] = scans
@@ -1484,7 +1527,7 @@ def ffmpeg_loader_finding(record, roots):
         reasons.append("Static lookup reached its evidence limit.")
     resolution = record.get("resolution") or {}
     if resolution.get("status") != "ok" or "ld_library_path" not in resolution:
-        reasons.append("The module's loaded library search path is unavailable. Recollect with --resolve --bundled-libs and check the load result.")
+        reasons.append("The module's loaded library search path is unavailable. Rerun the fleet command and check the module load result.")
     elif resolution.get("ld_library_path_omitted"):
         reasons.append("The captured module library search path is incomplete.")
     if not reasons:
@@ -1493,6 +1536,18 @@ def ffmpeg_loader_finding(record, roots):
             "source": "Collected ELF dependencies and loader paths",
             "action": " ".join(reasons + ["Verify which file the approved site workload uses."]),
             "external_candidates": external, "unresolved_references": unresolved}
+
+
+def observed_bundle_digest(root, scan_status, item):
+    digest = item.get("sha256") or ""
+    if (scan_status not in ("complete", "partial") or item.get("status") != "observed"
+            or not isinstance(digest, str) or not re.fullmatch(r"[a-fA-F0-9]{64}", digest)):
+        return None
+    path, target = Path(item.get("path") or ""), Path(item.get("realpath") or "")
+    if (root.is_absolute() and root != Path(root.anchor) and ".." not in root.parts
+            and all(root in p.parents and ".." not in p.parts for p in (path, target))):
+        return digest.lower()
+    return None
 
 
 def ffmpeg_assessment(record, app):
@@ -1509,14 +1564,11 @@ def ffmpeg_assessment(record, app):
         for item in scan.get("files", []):
             if item.get("component") != "ffmpeg":
                 continue
-            path, target = Path(item.get("path") or ""), Path(item.get("realpath") or "")
             digest = item.get("sha256") or ""
             state = "unverified"
-            if (scan.get("status") in ("complete", "partial") and item.get("status") == "observed"
-                    and root.is_absolute() and root != Path(root.anchor) and ".." not in root.parts
-                    and all(root in p.parents and ".." not in p.parts for p in (path, target))
-                    and re.fullmatch(r"[a-fA-F0-9]{64}", digest)):
-                digest = digest.lower()
+            observed = observed_bundle_digest(root, scan.get("status"), item)
+            if observed:
+                digest = observed
                 state = "unmatched"
                 if digest in affected:
                     state = "affected"
@@ -1538,9 +1590,9 @@ def ffmpeg_assessment(record, app):
                                    "Remediate that artifact using the approved procedure and rescan."})
     if incomplete:
         if scans is None:
-            action = "Recollect this module with --resolve --bundled-libs to inventory its bundled FFmpeg files."
+            action = "Rerun the fleet command to inventory this module's FFmpeg files."
         elif not roots:
-            action = "Verify this module's installation root and rerun --resolve --bundled-libs."
+            action = "Verify this module's installation root and rerun the fleet command."
         elif not states and all(s["scan_status"] == "complete" for s in roots):
             action = "No named FFmpeg files were identified in the scanned trees. Verify the vendor manifest and loader dependencies."
         else:
@@ -1959,16 +2011,19 @@ def interactive_log_channel(enabled):
         yield path, stream
 
 
-def stream_ssh(ssh, interactive, timeout, module_names, log_pipe=None):
+def stream_ssh(ssh, interactive, timeout, module_names, log_pipe=None, progress_timeout=SSH_IDLE_SECONDS):
     """Read live protocol lines and return frames, without relaying arbitrary remote output."""
     frames = []
     stage = ""
     diagnostics = b""
     pending = bytearray()
-    deadline = time.monotonic() + timeout
+    start = time.monotonic()
+    hard_deadline = start + (timeout if timeout is not None else max(SSH_MAX_SECONDS, progress_timeout))
+    deadline = hard_deadline if timeout is not None else start + min(SSH_IDLE_SECONDS, progress_timeout)
+    observed_stages = set()
 
     def accept_line(raw):
-        nonlocal stage
+        nonlocal stage, deadline
         if stage == "started" and len(raw) <= 320 and raw.startswith(PYTHON_INFO.encode()):
             version, _, path = raw[len(PYTHON_INFO):].decode("ascii", "replace").partition("\t")
             if re.fullmatch(r"3\.\d{1,3}\.\d{1,3}", version):
@@ -1980,13 +2035,24 @@ def stream_ssh(ssh, interactive, timeout, module_names, log_pipe=None):
         elif len(raw) <= 256 and raw.startswith(STAGE.encode()):
             payload = raw[len(STAGE):].decode("ascii", "replace")
             name, separator, module = payload.partition("\t")
+            name, indexed, root_index = name.partition("/")
+            if indexed and (name not in ("libraries", "component_cves") or not re.fullmatch(r"[1-9][0-9]{0,3}", root_index)):
+                return
             if name not in PROBE_STAGES or (not stage and name != "started"):
                 return
-            if separator and (name not in ("load", "show", "libraries", "component_cves") or not NAME.fullmatch(module)
-                              or not module_base(module, module_names)):
+            per_module = name in ("load", "show", "libraries", "component_cves")
+            if bool(separator) != per_module or (per_module and (not NAME.fullmatch(module)
+                                                                 or not module_base(module, module_names))):
                 return
+            key = (name, module, root_index or "1")
+            if timeout is None and key not in observed_stages:
+                observed_stages.add(key)
+                deadline = min(hard_deadline, time.monotonic() + progress_timeout)
             stage = name
-            print("  " + PROBE_STAGES[name] + (" " + module if module else ""), file=sys.stderr, flush=True)
+            detail = " " + module if module else ""
+            if indexed:
+                detail += " (install root " + root_index + ")"
+            print("  " + PROBE_STAGES[name] + detail, file=sys.stderr, flush=True)
 
     # Give SSH a regular file for stdin so a blocked login cannot block a write of the collector.
     with open(__file__, "rb") as source, subprocess.Popen(
@@ -2092,7 +2158,9 @@ def remote(system, site, applications, args):
             ssh = ["ssh"] + ssh_options(args.interactive, debug) + [host, command]
             if log_path is not None:
                 ssh[1:1] = ["-E", log_path]
-            code, frames, diagnostics, stage = stream_ssh(ssh, args.interactive, args.host_timeout, module_names, log_pipe)
+            stage_timeout = max(SSH_IDLE_SECONDS, args.module_timeout + 30, config.get("bundle_timeout", 0) + 30)
+            code, frames, diagnostics, stage = stream_ssh(ssh, args.interactive, args.host_timeout, module_names,
+                                                         log_pipe, progress_timeout=stage_timeout)
     except OSError:
         status = "ssh_unavailable"
     else:
@@ -2123,7 +2191,10 @@ def remote(system, site, applications, args):
                     print("  " + SSH_HINTS[result["status"]], file=sys.stderr, flush=True)
                 return result
     print("  " + SSH_HINTS[status], file=sys.stderr, flush=True)
-    return failed(system, status, applications)
+    result = failed(system, status, applications)
+    if config.get("bundled_libs"):
+        result.update(bundled_libraries_requested=True, component_cves_requested=component_cves)
+    return result
 
 
 def rows(snapshots, apps):
@@ -2287,7 +2358,7 @@ def component_cve_report_lines(snapshots, apps, summary_only=False):
     if not any(s.get("component_cves_requested") for s in snapshots):
         return "", []
     lines = ["", "## Packaged-component advisory candidates", "",
-             "Grype matched identified packages against the database installed at each site. "
+             "Grype checks identified packages against the database installed at each site when available. "
              "Review each candidate against the vendor build, backports and reachable features. "
              "Unidentified libraries and code embedded in other binaries can escape package matching."]
     status_text = {"scanner_unavailable": "Grype unavailable on the collecting host",
@@ -2299,7 +2370,8 @@ def component_cve_report_lines(snapshots, apps, summary_only=False):
                    "output_limit": "Scanner output exceeded the file-size limit", "timeout": "Scanner timed out",
                    "no_packages_identified": "No components identified; vulnerability coverage unknown",
                    "no_matches": "No matches among the identified components", "candidates": "Review candidates"}
-    root_count = coverage_gaps = candidates = 0
+    root_count = coverage_gaps = candidates = observed_native = unidentified_native = 0
+    brief = []
     for snap in snapshots:
         groups = {}
         missing = []
@@ -2312,23 +2384,52 @@ def component_cve_report_lines(snapshots, apps, summary_only=False):
                 if not scans:
                     missing.append(module)
                 for scan in scans:
-                    modules, _ = groups.setdefault(scan["root"], ([], scan.get("component_cves", {})))
+                    modules, _ = groups.setdefault(scan["root"], ([], scan))
                     if module not in modules:
                         modules.append(module)
         lines.extend(["", "### " + markdown_literal(snap["system"]), ""])
         if not groups:
             lines.append("No installation root with a package assessment in this snapshot.")
+            if summary_only:
+                brief.append("{} | No installation root assessed.".format(snap["system"]))
         coverage_gaps += len(missing) or int(not groups)
         if missing:
             lines.append("Modules without an assessed root: " + ", ".join(map(markdown_literal, missing)) + ".")
-        for root, (modules, scan) in groups.items():
+            if summary_only:
+                brief.append("{} | Modules without an assessed root: {}.".format(snap["system"], ", ".join(missing)))
+        for root, (modules, bundle) in groups.items():
+            scan = bundle.get("component_cves", {})
             root_count += 1
             candidates += scan.get("match_count", 0)
-            coverage_gaps += int(scan.get("status") not in ("candidates", "no_matches"))
+            observed = {f["realpath"] for f in bundle.get("files", []) if f.get("status") == "observed"}
+            evidence = scan.get("native_file_evidence", {}).get("packages_by_realpath", {})
+            unmatched = len(observed.difference(evidence))
+            observed_native += len(observed)
+            unidentified_native += unmatched
+            gap = (bundle.get("status") != "complete" or unmatched > 0
+                   or scan.get("status") not in ("candidates", "no_matches"))
+            coverage_gaps += int(gap)
             if summary_only:
+                if gap or scan.get("match_count"):
+                    state = status_text.get(scan.get("status"), "No package assessment")
+                    brief.append("{} | {} | {} | {}".format(snap["system"], ", ".join(modules), root, state))
+                    if unmatched:
+                        brief.append("Files without package and version evidence: {} of {}.".format(unmatched, len(observed)))
+                    if bundle.get("status") != "complete":
+                        brief.append("Native file inventory incomplete.")
+                    for row in scan.get("matches", [])[:5]:
+                        brief.append("{}  {}  {}  {}".format(row["id"], row["package"], row["version"] or "unknown version",
+                                                            row["severity"] or "unknown severity"))
+                    if scan.get("match_count", 0) > 5:
+                        brief.append("First five advisory candidates shown for this root. See report.md for details.")
                 continue
             lines.extend(["", "- " + markdown_literal(root) + " (" + ", ".join(map(markdown_literal, modules)) + ") — "
                           + status_text.get(scan.get("status"), "No package assessment for this root") + "."])
+            if observed:
+                lines.append("  - Native files without direct package and version evidence: {} of {}. "
+                             "See `bundled-libraries.csv` for individual paths.".format(unmatched, len(observed)))
+            if bundle.get("status") != "complete":
+                lines.append("  - Native file inventory incomplete. Check the root's scan status and issues in `snapshot.json`.")
             if "match_count" not in scan:
                 continue
             lines.append("  - {} identified packages, {} advisory matches. Grype {}. Database build {}.".format(
@@ -2349,7 +2450,10 @@ def component_cve_report_lines(snapshots, apps, summary_only=False):
                .format(candidates, "candidate" if candidates == 1 else "candidates",
                        root_count, "root" if root_count == 1 else "roots", coverage_gaps,
                        "gap" if coverage_gaps == 1 else "gaps", "requires" if coverage_gaps == 1 else "require"))
-    return summary, lines
+    if observed_native:
+        summary += " Native files without direct package and version evidence: {} of {}.".format(
+            unidentified_native, observed_native)
+    return summary, brief if summary_only else lines
 
 
 def ffmpeg_report_lines(records):
@@ -2599,9 +2703,11 @@ def terminal_report(snapshots, apps, catalog, width=100, color=False):
     add("Release and update comparisons are evidence-based; unknowns are not patch certification.", tone="muted")
     add()
     add("SECURITY ACTIONS", tone="heading")
-    package_summary, _ = component_cve_report_lines(snapshots, apps, summary_only=True)
+    package_summary, package_details = component_cve_report_lines(snapshots, apps, summary_only=True)
     if package_summary:
         add(package_summary + " See the packaged-component evidence in report.md.")
+        for line in package_details:
+            add(line, prefix="  ")
     actions = [(r, finding) for r in computed.values() for finding in r.get("security_findings", [])]
     for r, finding in actions:
         tone = "error" if finding["status"] == "affected" else "review"
@@ -2765,7 +2871,8 @@ def width_arg(value):
 
 def write_bundled_manifest(path, snapshots, apps):
     fields = ("system application module root scan_status kind component path realpath "
-              "file_status sha256 version_hint symlink_target soname needed rpath runpath elf_status").split()
+              "file_status sha256 version_hint symlink_target soname needed rpath runpath elf_status "
+              "package_evidence_status versioned_packages").split()
     with path.open("w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=fields)
         writer.writeheader()
@@ -2775,12 +2882,19 @@ def write_bundled_manifest(path, snapshots, apps):
                     for scan in record.get("bundled_libraries", []):
                         common = {"system": snapshot["system"], "application": app_id, "module": record["module"],
                                   "root": scan.get("root"), "scan_status": scan.get("status")}
+                        evidence = scan.get("component_cves", {}).get("native_file_evidence", {}).get("packages_by_realpath")
                         for item in scan.get("files", []):
                             elf = item.get("elf", {})
                             row = {k: item.get(k) for k in (
                                 "kind", "component", "path", "realpath", "sha256", "version_hint", "symlink_target")}
                             row.update(common, file_status=item.get("status"), elf_status=elf.get("status"),
                                        soname=elf.get("soname"))
+                            packages = []
+                            row["package_evidence_status"] = "unassessed"
+                            if item.get("status") == "observed" and evidence is not None:
+                                packages = evidence.get(item["realpath"], [])
+                                row["package_evidence_status"] = "direct_versioned_package" if packages else "no_direct_package_evidence"
+                            row["versioned_packages"] = json.dumps(packages, ensure_ascii=False)
                             for key in ("needed", "rpath", "runpath"):
                                 row[key] = json.dumps(elf.get(key, []), ensure_ascii=False)
                             writer.writerow(row)
@@ -2917,6 +3031,30 @@ def fingerprint(record, compare_components=True, compare_links=True):
             "product_metadata_candidates": [metadata(m) for m in record.get("product_metadata_candidates", [primary] if primary else [])]}
 
 
+def bundle_hash_diff(left, right):
+    def observed(scans):
+        files = {}
+        for scan in scans:
+            root = Path(scan.get("root") or "")
+            for item in scan.get("files", []):
+                digest = observed_bundle_digest(root, scan.get("status"), item)
+                if digest:
+                    files[(str(root), item["path"])] = {"root": str(root), "path": item["path"],
+                                                        "realpath": item["realpath"], "sha256": digest}
+        return files
+
+    before, after = observed(left), observed(right)
+    common = before.keys() & after.keys()
+    # Missing files or digests can reflect a different scan budget or collector.
+    # Only two direct observations at the same path can establish a replacement.
+    changed = sorted(key for key in common if before[key]["sha256"] != after[key]["sha256"])
+    complete = (before.keys() == after.keys()
+                and all(scan.get("status") == "complete" for scans in (left, right) for scan in scans))
+    coverage = {"status": ("not_comparable" if not common else "compared" if complete else "partial"),
+                "before_hashed_paths": len(before), "after_hashed_paths": len(after), "compared_paths": len(common)}
+    return coverage, [before[key] for key in changed], [after[key] for key in changed]
+
+
 def diff(before, after):
     old = {s["system"]: s for s in before}
     new = {s["system"]: s for s in after}
@@ -2946,6 +3084,11 @@ def diff(before, after):
                     components_collected = all("components" in row.get("product_metadata", {}) for row in (l, r))
                     links_collected = a.get("symlink_traces_collected") and b.get("symlink_traces_collected")
                     m, n = (fingerprint(row, components_collected, links_collected) for row in (l, r))
+                    if "bundled_libraries" in l or "bundled_libraries" in r:
+                        coverage, old_files, new_files = bundle_hash_diff(l.get("bundled_libraries") or [],
+                                                                          r.get("bundled_libraries") or [])
+                        item["bundled_hash_comparison"] = coverage
+                        m["bundled_file_sha256"], n["bundled_file_sha256"] = old_files, new_files
                     fields = [k for k in m if m[k] != n[k]]
                     item.update(status="evidence_changed" if fields else "no_observed_change",
                                 changed_fields=fields)
@@ -3028,6 +3171,11 @@ def add_ssh_mode(parser):
     parser.set_defaults(interactive=sys.stdin.isatty())
 
 
+class FleetScanMode(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        namespace.resolve = namespace.bundled_libs = namespace.component_cves = self.const
+
+
 def parser():
     p = argparse.ArgumentParser(description=__doc__)
     sub = p.add_subparsers(dest="command")
@@ -3041,14 +3189,23 @@ def parser():
             q.add_argument("--no-terminal", action="store_true", help="write reports without printing the full terminal view")
         q.add_argument("--width", type=width_arg, help="terminal columns (48-240; otherwise detect terminal width)")
         q.add_argument("--color", choices=("auto", "always", "never"), default="auto", help="terminal styling; report.txt is always plain text")
-        if name not in ("report", "terminal"):
+        if name in ("collect", "fleet"):
+            q.set_defaults(resolve=True, bundled_libs=True, component_cves=True)
+            scan = q.add_mutually_exclusive_group()
+            scan.add_argument("--discovery-only", action=FleetScanMode, nargs=0, const=False,
+                              help="read module definitions without loading modules or scanning installation trees")
+            scan.add_argument("--resolve", "--bundled-libs", "--component-cves", action=FleetScanMode,
+                              nargs=0, const=True, dest="full_scan",
+                              help="load modules and inspect installed files with the local vulnerability database (default)")
+        elif name == "local":
             q.add_argument("--resolve", action="store_true", help="load selected modules in isolated child shells; never run apps")
             q.add_argument("--bundled-libs", action="store_true",
                            help="inventory native libraries and FFmpeg files in observed product installs")
             q.add_argument("--component-cves", action="store_true",
                            help="also run the site's installed Grype with its local database; implies --bundled-libs")
-            q.add_argument("--bundle-timeout", type=positive_seconds, default=60,
-                           help="seconds per install root for each library or CVE scan (default 60)")
+        if name not in ("report", "terminal"):
+            q.add_argument("--bundle-timeout", type=positive_seconds, default=60 if name == "local" else 300,
+                           help="seconds per install root for each library or CVE scan (default %(default)s)")
             q.add_argument("--spider", action="store_true", help="also discover Lmod hidden hierarchy names")
             q.add_argument("--module-timeout", type=int, default=30)
         if name == "local":
@@ -3067,7 +3224,8 @@ def parser():
             startup.add_argument("--no-login-shell", dest="login_shell", action="store_false",
                                  help="use the remote command environment without Bash login startup")
             q.set_defaults(login_shell=None)
-            q.add_argument("--host-timeout", type=int, default=300)
+            q.add_argument("--host-timeout", type=positive_seconds,
+                           help="override progress-based SSH timeouts with a whole-host time limit in seconds")
         else:
             q.add_argument("snapshots", nargs="+", help="snapshot.json files or report directories")
     q = sub.add_parser("diff")
