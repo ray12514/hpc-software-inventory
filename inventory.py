@@ -440,6 +440,12 @@ FFMPEG_TEC_EXECUTABLE = re.compile(r"(?:tec360|tecplot(?:360)?)(?:[._-](?:bin|li
 FFMPEG_MAX_ELF_PROBES = 32
 FFMPEG_MAX_DIRECTORIES = 96
 FFMPEG_MAX_ENTRIES = 16000
+FFMPEG_VERSION_TIMEOUT = 2.0
+FFMPEG_VERSION_ROOT_BUDGET = 3.0
+FFMPEG_VERSION_OUTPUT_LIMIT = 32768
+FFMPEG_VERSION_HELPER = re.compile(r"(?:tec(?:plot)?[-_])?ffmpeg(?:[-.][0-9]+(?:\.[0-9]+)*)?$", re.I)
+FFMPEG_VERSION_TOKEN = re.compile(
+    rb"^ffmpeg version ([A-Za-z0-9][A-Za-z0-9.+_:~-]{0,127})(?:[ \t]+Copyright[^\r\n]*)?\r?$", re.M)
 
 
 def ffmpeg_component(name):
@@ -728,7 +734,72 @@ def scan_component_cves(root, timeout, files=None):
     return {"status": status, "scanner": "Grype"}
 
 
-def scan_bundled_libraries(root, timeout=30, ffmpeg_only=False, runtime_dirs=()):
+def ffmpeg_version_probe(stream, path, elf, library_dirs, timeout):
+    """Ask this already-open Linux executable for its version without looking up a command on PATH."""
+    import signal
+
+    mode = os.fstat(stream.fileno()).st_mode
+    if (elf.get("status") != "ok" or elf.get("object") != "executable" or elf.get("soname")
+            or not FFMPEG_VERSION_HELPER.fullmatch(os.path.basename(path))
+            or not stat.S_ISREG(mode) or not mode & 0o111 or mode & (stat.S_ISUID | stat.S_ISGID)):
+        return {"status": "ineligible_executable"}
+    if not sys.platform.startswith("linux"):
+        return {"status": "unsupported_platform"}
+    import resource
+
+    # Pin the same inode inspected and hashed by the caller across exec. A change to a
+    # symlink or a rename between inspection and process start cannot select another program.
+    fd = stream.fileno()
+    executable = "/proc/self/fd/" + str(fd)
+    env = {"LC_ALL": "C", "AV_LOG_FORCE_NOCOLOR": "1"}
+    directories = [d for d in library_dirs if isinstance(d, str) and os.path.isabs(d)
+                   and d.isprintable() and len(d) <= 1024 and ".." not in Path(d).parts
+                   and not any(c in d for c in ":;$")]
+    if directories:
+        env["LD_LIBRARY_PATH"] = ":".join(directories[:64])
+
+    def limit_output():
+        _, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+        limit = FFMPEG_VERSION_OUTPUT_LIMIT if hard == resource.RLIM_INFINITY else min(hard, FFMPEG_VERSION_OUTPUT_LIMIT)
+        resource.setrlimit(resource.RLIMIT_FSIZE, (limit, limit))
+
+    try:
+        stream.seek(0)
+        header = stream.read(20)
+        with open("/proc/self/exe", "rb") as current:
+            native = current.read(20)
+        if (len(header) != 20 or header[:4] != b"\x7fELF" or header[4:6] != native[4:6]
+                or header[18:20] != native[18:20]):
+            return {"status": "unsupported_architecture"}
+        with tempfile.TemporaryFile() as output:
+            with subprocess.Popen([path, "-version"], executable=executable, pass_fds=(fd,), cwd="/",
+                                  env=env, stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
+                                  start_new_session=True, preexec_fn=limit_output) as proc:
+                try:
+                    code = proc.wait(timeout=timeout)
+                except subprocess.TimeoutExpired:
+                    return {"status": "timeout"}
+                finally:
+                    if proc.returncode is None:
+                        try:
+                            os.killpg(proc.pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+            if code == -signal.SIGXFSZ or os.fstat(output.fileno()).st_size >= FFMPEG_VERSION_OUTPUT_LIMIT:
+                return {"status": "output_limit"}
+            if code:
+                return {"status": "command_failed"}
+            output.seek(0)
+            versions = set(FFMPEG_VERSION_TOKEN.findall(output.read(FFMPEG_VERSION_OUTPUT_LIMIT)))
+            if len(versions) == 1:
+                return {"status": "ok", "version": versions.pop().decode("ascii")}
+            return {"status": "unrecognized_output"}
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return {"status": "command_unavailable"}
+
+
+def scan_bundled_libraries(root, timeout=30, ffmpeg_only=False, runtime_dirs=(), probe_ffmpeg=False,
+                           probe_library_dirs=()):
     """Inventory named shared libraries, FFmpeg tools and loadable ELFs, under an observed install root."""
     root = str(root)
     result = {"root": root, "status": "complete", "scope": "tecplot_ffmpeg" if ffmpeg_only else "full",
@@ -768,6 +839,9 @@ def scan_bundled_libraries(root, timeout=30, ffmpeg_only=False, runtime_dirs=())
         return result
     deadline = time.monotonic() + timeout
     hashed, record_bytes, cache = 0, 0, {}
+    version_probes = {}
+    version_attempts = 0
+    version_budget = FFMPEG_VERSION_ROOT_BUDGET
     pending = [str(top)]
     deferred = []
     visited = set()
@@ -819,8 +893,13 @@ def scan_bundled_libraries(root, timeout=30, ffmpeg_only=False, runtime_dirs=())
         result["files"].append(item)
         return True
 
+    def helper_runtime_path(path):
+        parent = Path(path).parent
+        return (str(parent) in probe_library_dirs or str(parent) in runtime_dirs
+                or all(FFMPEG_RUNTIME_DIR.fullmatch(name) for name in parent.relative_to(top).parts))
+
     def inspect(path, real, info, link_target, directory_fd):
-        nonlocal hashed
+        nonlocal hashed, version_budget, version_attempts
         family = ffmpeg_component(path) or ffmpeg_component(real)
         shared = bool(BUNDLE_SHARED_NAME.search(path.rsplit("/", 1)[-1]) or BUNDLE_SHARED_NAME.search(real.rsplit("/", 1)[-1]))
         item = {"path": path, "realpath": real, "component": "ffmpeg" if family else "other",
@@ -911,6 +990,25 @@ def scan_bundled_libraries(root, timeout=30, ffmpeg_only=False, runtime_dirs=())
                             # banner. Newer "%s version %s" builds provide no such hint.
                             if helper and credited and len(banner_versions) == 1:
                                 hint = next(iter(banner_versions))
+                probe = None
+                if probe_ffmpeg and family == "ffmpeg" and not shared:
+                    # A CLI version describes this file only. A path alias for the
+                    # same executable reuses the result. Distinct copies remain independent.
+                    identity = (real, key)
+                    probe = version_probes.get(identity)
+                    if probe is None:
+                        start = time.monotonic()
+                        remaining = min(FFMPEG_VERSION_TIMEOUT, deadline - start, version_budget)
+                        if not ffmpeg_only and not (helper_runtime_path(path) or helper_runtime_path(real)):
+                            probe = {"status": "outside_runtime_directories"}
+                        elif remaining <= 0 or version_attempts >= 4:
+                            probe = {"status": "probe_limit"}
+                        else:
+                            probe = ffmpeg_version_probe(stream, real, elf, probe_library_dirs, remaining)
+                            version_budget -= time.monotonic() - start
+                            if probe["status"] not in ("ineligible_executable", "unsupported_architecture", "unsupported_platform"):
+                                version_attempts += 1
+                            version_probes[identity] = probe
                 end = os.fstat(stream.fileno())
                 if (end.st_mtime_ns != info.st_mtime_ns or end.st_ctime_ns != info.st_ctime_ns
                         or end.st_size != info.st_size or not os.path.samestat(end, info)
@@ -920,6 +1018,8 @@ def scan_bundled_libraries(root, timeout=30, ffmpeg_only=False, runtime_dirs=())
                     item["sha256"] = digest
                 if hint:
                     item["version_hint"] = hint
+                if probe is not None:
+                    item["version_probe"] = probe
                 cache[key] = {"elf": elf, "sha256": digest, "helper": helper, "version_hint": hint}
         except (OSError, ValueError):
             required = not ffmpeg_only or family or FFMPEG_TEC_EXECUTABLE.fullmatch(os.path.basename(path))
@@ -1252,15 +1352,16 @@ def collect(system, applications, module_init="", resolve=False, spider=False, t
                 scans = []
                 for root_index, root in enumerate(product_bundle_roots(item, app), 1):
                     runtime_dirs = tecplot_runtime_dirs(root, item) if check_ffmpeg else ()
-                    key = (root, runtime_dirs)
+                    probe_ffmpeg = scheme == "tecplot"
+                    probe_dirs = tuple(item.get("resolution", {}).get("ld_library_path", ())) if probe_ffmpeg else ()
+                    key = (root, runtime_dirs, probe_ffmpeg, probe_dirs)
                     if key not in scanned_roots:
                         suffix = "/" + str(root_index) if root_index > 1 else ""
                         if progress and suffix:
                             progress(stage + suffix, name)
-                        if check_ffmpeg:
-                            scan = scan_bundled_libraries(root, timeout=bundle_timeout, ffmpeg_only=True, runtime_dirs=runtime_dirs)
-                        else:
-                            scan = scan_bundled_libraries(root, timeout=bundle_timeout)
+                        scan = scan_bundled_libraries(root, timeout=bundle_timeout, ffmpeg_only=check_ffmpeg,
+                                                      runtime_dirs=runtime_dirs, probe_ffmpeg=probe_ffmpeg,
+                                                      probe_library_dirs=probe_dirs)
                         if component_cves and scan["status"] in ("complete", "partial"):
                             if progress:
                                 progress("component_cves" + suffix, name)
@@ -1684,14 +1785,17 @@ def ffmpeg_loader_finding(record, roots):
             "external_candidates": external, "unresolved_references": unresolved}
 
 
+def observed_bundle_file(root, scan_status, item):
+    path, target = Path(item.get("path") or ""), Path(item.get("realpath") or "")
+    return (scan_status in ("complete", "partial") and item.get("status") == "observed"
+            and root.is_absolute() and root != Path(root.anchor) and ".." not in root.parts
+            and all(root in p.parents and ".." not in p.parts for p in (path, target)))
+
+
 def observed_bundle_digest(root, scan_status, item):
     digest = item.get("sha256") or ""
-    if (scan_status not in ("complete", "partial") or item.get("status") != "observed"
-            or not isinstance(digest, str) or not re.fullmatch(r"[a-fA-F0-9]{64}", digest)):
-        return None
-    path, target = Path(item.get("path") or ""), Path(item.get("realpath") or "")
-    if (root.is_absolute() and root != Path(root.anchor) and ".." not in root.parts
-            and all(root in p.parents and ".." not in p.parts for p in (path, target))):
+    if (isinstance(digest, str) and re.fullmatch(r"[a-fA-F0-9]{64}", digest)
+            and observed_bundle_file(root, scan_status, item)):
         return digest.lower()
     return None
 
@@ -1703,7 +1807,9 @@ def ffmpeg_assessment(record, app):
     policy = app.get("ffmpeg_policy", {})
     affected = {v.lower() for v in policy.get("affected_sha256", [])}
     approved = {v.lower() for v in policy.get("approved_sha256", [])}
+    configured = bool(affected or approved)
     roots = []
+    outdated = {}
     for scan in scans or []:
         root = Path(scan.get("root") or "")
         files = []
@@ -1711,17 +1817,31 @@ def ffmpeg_assessment(record, app):
             if item.get("component") != "ffmpeg":
                 continue
             digest = item.get("sha256") or ""
-            state = "unverified"
+            valid_file = observed_bundle_file(root, scan.get("status"), item)
+            state = "not_configured" if valid_file and not configured else "unverified"
             observed = observed_bundle_digest(root, scan.get("status"), item)
             if observed:
                 digest = observed
-                state = "unmatched"
+                state = "unmatched" if configured else "not_configured"
                 if digest in affected:
                     state = "affected"
                 elif digest in approved:
                     state = "approved"
-            files.append({"path": item.get("path"), "realpath": item.get("realpath"), "sha256": digest,
-                          "observation": item.get("status"), "hash_assessment": state})
+            component = item.get("component_name") or ffmpeg_component(item.get("path") or "")
+            artifact = {"path": item.get("path"), "realpath": item.get("realpath"), "sha256": digest,
+                        "component_name": component, "observation": item.get("status"), "hash_assessment": state}
+            if component == "ffmpeg" and valid_file:
+                if item.get("version_hint"):
+                    artifact["version_hint"] = item["version_hint"]
+                probe = item.get("version_probe") or {}
+                if probe.get("status"):
+                    artifact["version_probe"] = probe
+                if probe.get("status") == "ok" and isinstance(probe.get("version"), str) and probe["version"]:
+                    release = ffmpeg_release_review(probe["version"], app.get("ffmpeg_releases"))
+                    artifact["release_review"] = release
+                    if release["status"] == "later_security_fixes":
+                        outdated.setdefault((probe["version"], artifact["realpath"]), artifact)
+            files.append(artifact)
         roots.append({"root": scan.get("root"), "scan_status": scan.get("status", "unknown"),
                       "scope": scan.get("scope", "full"), "files": files})
 
@@ -1730,7 +1850,7 @@ def ffmpeg_assessment(record, app):
                   or any(s in ("unmatched", "unverified") for s in states))
     # A digest identifies that exact file even when scanning a different file in the tree failed.
     findings = []
-    source = policy.get("source") or "Local inventory with no site FFmpeg checksum policy supplied"
+    source = (policy.get("source") if configured else None) or "Collected FFmpeg file evidence"
     if "affected" in states:
         findings.append({"id": "BUNDLED-FFMPEG", "component": "ffmpeg", "status": "affected", "source": source,
                          "action": "The recorded SHA-256 matches a file listed as affected in the site policy. "
@@ -1745,23 +1865,32 @@ def ffmpeg_assessment(record, app):
                       "For an expected copy in a different location, inspect this system with --bundled-libs.")
         elif not states and all(s["scan_status"] == "complete" for s in roots):
             action = "No named FFmpeg files were identified in the scanned trees. Verify the vendor manifest and loader dependencies."
-        else:
+        elif configured:
             action = "Review incomplete coverage and unverified FFmpeg artifacts against vendor or site-approved hashes."
+        else:
+            action = "Review the skipped or unverified FFmpeg files and scan limits in snapshot.json."
         findings.append({"id": "BUNDLED-FFMPEG", "component": "ffmpeg", "status": "review_required",
                          "source": source, "action": action})
     for finding in findings:
         target_states = {"affected"} if finding["status"] == "affected" else {"unmatched", "unverified"}
         finding["artifact_examples"] = [f["path"] for s in roots for f in s["files"]
                                         if f["hash_assessment"] in target_states and f["path"]][:4]
-    status = "review_required" if incomplete else "approved_files"
+    status = "review_required" if incomplete else ("approved_files" if configured else "inventory_only")
     if "affected" in states:
         status = "affected"
-    review = {"status": status, "file_status": status, "source": source, "roots": roots}
+    review = {"status": status, "file_status": status, "source": source, "roots": roots,
+              "checksum_policy": "configured" if configured else "not_configured"}
+    for artifact in outdated.values():
+        release = artifact["release_review"]
+        findings.append({"id": "FFMPEG-RELEASE", "component": "ffmpeg", "status": "review_required",
+                         "source": release["source"], "artifact_examples": [artifact["path"]],
+                         "action": "Bundled FFmpeg CLI {}. {}"
+                                   .format(artifact["version_probe"]["version"], release["summary"])})
     loader = ffmpeg_loader_finding(record, roots)
     if loader:
         findings.append(loader)
-        if status == "approved_files":
-            review["status"] = "review_required"
+    if (outdated or loader) and status != "affected":
+        review["status"] = "review_required"
     return review, findings
 
 
@@ -1776,7 +1905,7 @@ def security_assessment(record, app, release_status, maintenance, platform):
         result["security_status"] = ("affected" if any(f["status"] == "affected" for f in result["security_findings"])
                                      else "review_required")
     elif result["security_status"] == "no_rules":
-        result["security_status"] = "approved_files"
+        result["security_status"] = result["ffmpeg_review"]["status"]
     return result
 
 
@@ -2441,6 +2570,8 @@ def no_security_actions(records):
     assessments = [(r.get("security_status"), r.get("ffmpeg_review", {}).get("status")) for r in records]
     if any(status == "approved_files" for _, status in assessments):
         return "The recorded FFmpeg artifacts matched site-approved SHA-256 values. See the coverage by system below."
+    if any(status == "inventory_only" for _, status in assessments):
+        return "FFmpeg inventory recorded. See the bundled executable version and advisory coverage by module."
     if not any(status == "no_match" for status, _ in assessments):
         return "No installations assessed against an advisory. Check discovery and catalog coverage below."
     return "No catalog actions identified in the collected evidence. See coverage by system below."
@@ -2455,8 +2586,8 @@ def library_scope_notes(snapshots):
             scope = "full"  # Snapshots predating the targeted scan used a full native inventory.
         if scope == "tecplot_ffmpeg":
             note = ("Routine scope covers Simulink evidence for MATLAB and FFmpeg in selected Tecplot directories. "
-                    "The FFmpeg check prioritizes known filenames and samples additional candidates by shared-library name. "
-                    "Other native libraries and package CVEs are outside this check.")
+                    "Bundled ffmpeg executables report their versions for comparison with reviewed upstream releases. "
+                    "Other native libraries and package-wide CVE matching require a broader scan.")
         elif scope == "full":
             note = ("Full native inventory requested. " +
                     ("Package CVE matching requested." if snap.get("component_cves_requested")
@@ -2640,6 +2771,43 @@ def component_cve_report_lines(snapshots, apps, summary_only=False):
     return summary, brief if summary_only else lines
 
 
+def ffmpeg_version_fields(review):
+    """Show one version result per physical ffmpeg CLI, including when only libraries were observed."""
+    fields = []
+    helpers = {}
+    for scan in review["roots"]:
+        for item in scan["files"]:
+            if item.get("component_name") == "ffmpeg" and item.get("path"):
+                helpers.setdefault(item.get("realpath") or item["path"], item)
+    for item in list(helpers.values())[:4]:
+        probe = item.get("version_probe") or {}
+        release = item.get("release_review")
+        if probe.get("status") == "ok" and release:
+            fields.append(("FFmpeg CLI version", "{} (-version)".format(probe["version"])))
+        elif item.get("version_hint"):
+            fields.append(("FFmpeg CLI version", "{} (embedded banner hint)".format(item["version_hint"])))
+        else:
+            fields.append(("FFmpeg CLI version", "Unknown"))
+        fields.append(("FFmpeg executable", item["path"]))
+        if release:
+            fields.append(("Release review", release["summary"]))
+            if release.get("reviewed") and release["reviewed"] not in release["summary"]:
+                fields.append(("Catalog reviewed", release["reviewed"]))
+            if release.get("source"):
+                fields.append(("Release source", release["source"]))
+        elif probe.get("status"):
+            fields.append(("Version check", probe["status"].replace("_", " ")))
+        else:
+            fields.append(("Version check", "Recollect to read this executable's -version output."))
+    if len(helpers) > 4:
+        fields.append(("More executables", "{} additional paths in assessment.json".format(len(helpers) - 4)))
+    if not helpers:
+        fields.append(("FFmpeg CLI version", "Unknown. No bundled ffmpeg executable was recorded."))
+    if review.get("checksum_policy") == "not_configured":
+        fields.append(("Checksum policy", "No site checksum policy configured."))
+    return fields
+
+
 def ffmpeg_report_lines(records):
     reviewed = [row for row in records if row.get("ffmpeg_review")]
     if not reviewed:
@@ -2649,15 +2817,20 @@ def ffmpeg_report_lines(records):
              "The file inventory is in `bundled-libraries.csv`. Full native scans also record declared "
              "dependencies and static loader candidates in `snapshot.json`. Runtime selection requires separate evidence."]
     labels = {"affected": "site-listed affected file", "unverified": "unverified file",
-              "unmatched": "SHA-256 absent from the site policy", "approved": "site-approved SHA-256"}
+              "unmatched": "SHA-256 absent from the configured site policy", "approved": "site-approved SHA-256",
+              "not_configured": "observed SHA-256"}
     for row in reviewed:
         review = row["ffmpeg_review"]
         heading = " · ".join(markdown_literal(value) for value in (row["system"], row["module"]))
         lines.extend(["", "### " + heading, ""])
         if row.get("observed_release"):
-            lines.append("Release " + markdown_literal(row["observed_release"]) + " (" +
+            lines.append("Application release " + markdown_literal(row["observed_release"]) + " (" +
                          markdown_literal(row.get("release_evidence", "unknown")) + ").")
-        lines.extend(["Review source: " + markdown_literal(review["source"]), ""])
+        for label, value in ffmpeg_version_fields(review):
+            lines.append("- **" + label + "** " + markdown_literal(value))
+        if review.get("checksum_policy") == "configured":
+            lines.append("- **Checksum policy source** " + markdown_literal(review["source"]))
+        lines.append("")
         if not review["roots"]:
             lines.append("No installation root was scanned for this module.")
         for scan in review["roots"]:
@@ -2707,6 +2880,7 @@ def summary_rows(snapshots, apps, records):
             security_counts = []
             for key, caption in (("affected", "Affected"), ("review_required", "Review required"),
                                  ("approved_files", "Recorded FFmpeg files match site approvals"),
+                                 ("inventory_only", "FFmpeg inventory recorded"),
                                  ("no_match", "No matching catalog rule"), ("no_rules", "No advisory rules configured")):
                 count = assessments.count(key)
                 if count:
@@ -2765,6 +2939,14 @@ def html_report(records, summary, apps, catalog, snapshots):
     if package_summary:
         security = ("<p>" + esc(package_summary) + ' <a href="report.md">Review package evidence in report.md</a>.</p>'
                     + security)
+    ffmpeg_rows = []
+    for r in records:
+        if r.get("ffmpeg_review"):
+            evidence = "".join("<dt>{}</dt><dd>{}</dd>".format(esc(label), esc(value))
+                               for label, value in ffmpeg_version_fields(r["ffmpeg_review"]))
+            ffmpeg_rows.append([esc(r["system"]), esc(r["module"]), "<dl>" + evidence + "</dl>"])
+    ffmpeg = ("<h2>Bundled FFmpeg versions</h2>" + table(["System", "Module", "Version evidence"], ffmpeg_rows)
+              if ffmpeg_rows else "")
     details = []
     detail_keys = ("module_version", "default_for", "modulefile", "modulefile_realpath", "modulefile_sha256",
                    "listed_modulepaths", "alias_targets", "install_roots", "install_realpaths", "executables", "executable_realpaths",
@@ -2788,7 +2970,7 @@ details{min-width:120px}summary{cursor:pointer;color:#146e79;font-weight:600}dl{
 @media print{body{background:white}main{padding:10px}.table-wrap{overflow:visible}table{font-size:10px}.metric{padding:8px}}
 </style></head><body><main><header><h1>HPC software inventory</h1><p>Cross-system application release and maintenance evidence · Catalog reviewed """ + esc(catalog.get("reviewed")) + "</p></header>" + (
         '<div class="metrics">' + cards + '</div><p>Release and maintenance indicators are not patch or security certification. Labels and path hints are provisional; unknowns require review.</p>'
-        + "<h2>Security actions</h2>" + security
+        + "<h2>Security actions</h2>" + security + ffmpeg
         + "<h2>Vendor release baseline</h2>" + table(["Application", "Latest release family", "Source"], sources)
         + "<h2>System review</h2>" + table(["System", "Site", "Application", "Target release", "Visible modules", "Default release evidence", "Review", "Security coverage by module"], summaries)
         + "<h2>Module and installation evidence</h2>" + table(["System", "Application", "Module", "Observed release", "Release comparison", "Release evidence", "Installed build", "Installed update", "Reviewed update for release", "Maintenance comparison", "Update evidence", "Security assessment", "Details"], details)
@@ -2995,6 +3177,9 @@ def terminal_report(snapshots, apps, catalog, width=100, color=False):
                     verdict = f"Maintenance update available for {observed_value} ({target_text})"
                 field("Update review", verdict, tone=tone)
                 field("Product build", terminal_text(r.get("product_version"), "unknown"))
+                if r.get("ffmpeg_review"):
+                    for label, value in ffmpeg_version_fields(r["ffmpeg_review"]):
+                        field(label, value)
                 if r.get("latest_build_for_release"):
                     field("Reviewed build", r["latest_build_for_release"])
                     field("Build review", terminal_text(r.get("build_status")).replace("_", " "))
@@ -3060,7 +3245,7 @@ def width_arg(value):
 def write_bundled_manifest(path, snapshots, apps):
     fields = ("system application module root scan_status kind component path realpath "
               "file_status sha256 version_hint symlink_target soname needed rpath runpath elf_status "
-              "package_evidence_status versioned_packages scan_scope").split()
+              "package_evidence_status versioned_packages scan_scope ffmpeg_cli_version ffmpeg_version_probe_status").split()
     with path.open("w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=fields)
         writer.writeheader()
@@ -3078,6 +3263,11 @@ def write_bundled_manifest(path, snapshots, apps):
                                 "kind", "component", "path", "realpath", "sha256", "version_hint", "symlink_target")}
                             row.update(common, file_status=item.get("status"), elf_status=elf.get("status"),
                                        soname=elf.get("soname"))
+                            if item.get("component_name") == "ffmpeg":
+                                probe = item.get("version_probe") or {}
+                                row["ffmpeg_version_probe_status"] = probe.get("status")
+                                if probe.get("status") == "ok":
+                                    row["ffmpeg_cli_version"] = probe.get("version")
                             packages = []
                             row["package_evidence_status"] = "unassessed"
                             if item.get("status") == "observed" and evidence is not None:
@@ -3294,6 +3484,85 @@ def diff(before, after):
     return changes
 
 
+FFMPEG_RELEASE = re.compile(r"([0-9]{1,3})\.([0-9]{1,3})(?:\.([0-9]{1,4}))?")
+
+
+def ffmpeg_release_number(value):
+    match = FFMPEG_RELEASE.fullmatch(value) if isinstance(value, str) else None
+    if match:
+        return tuple(int(part or 0) for part in match.groups())
+    return None
+
+
+def validate_ffmpeg_releases(baseline):
+    if not isinstance(baseline, dict) or not isinstance(baseline.get("branches"), dict) or not baseline["branches"]:
+        raise ValueError("Missing FFmpeg release branches")
+    date = baseline.get("reviewed")
+    if not isinstance(date, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", date):
+        raise ValueError("Missing FFmpeg release review date")
+    dt.datetime.strptime(date, "%Y-%m-%d")
+    for field in ("source", "releases_source"):
+        if not isinstance(baseline.get(field), str) or not baseline[field].strip() or not baseline[field].isprintable():
+            raise ValueError("Missing FFmpeg release source: " + field)
+    for branch, data in baseline["branches"].items():
+        if not isinstance(data, dict) or not re.fullmatch(r"[0-9]{1,3}\.[0-9]{1,3}", branch):
+            raise ValueError("Invalid FFmpeg release branch")
+        latest = ffmpeg_release_number(data.get("latest"))
+        if (not latest or latest[:2] != ffmpeg_release_number(branch)[:2]
+                or not isinstance(data.get("security_fixes"), dict)
+                or ("listed_on_downloads" in data and type(data["listed_on_downloads"]) is not bool)):
+            raise ValueError("Invalid FFmpeg baseline for branch " + branch)
+        for release, cves in data["security_fixes"].items():
+            fixed = ffmpeg_release_number(release)
+            if (not fixed or fixed[:2] != latest[:2] or fixed > latest or not isinstance(cves, list)
+                    or not cves or any(not isinstance(c, str) or not re.fullmatch(r"CVE-[0-9]{4}-[0-9]{4,}", c) for c in cves)):
+                raise ValueError("Invalid FFmpeg security-fix entry for " + release)
+
+
+def ffmpeg_release_review(version, baseline):
+    """Review a helper's reported upstream tag against dated same-branch release notes."""
+    baseline = baseline or {}
+    result = {"reviewed": baseline.get("reviewed"), "source": baseline.get("source")}
+    # Preserve the reported build string. Only compare a clearly identifiable
+    # upstream base, including static builds and typical distro package revisions.
+    token = version[1:] if version.startswith("n") else version
+    tag, _, suffix = token.partition("-")
+    packaged = re.fullmatch(r"static|[0-9]+(?:ubuntu[0-9]|[+~.]deb[0-9]|\.el[0-9]|\.fc[0-9])[a-zA-Z0-9.+~]*", suffix)
+    observed = ffmpeg_release_number(tag) if not suffix or packaged else None
+    if observed is None:
+        result.update(status="unrecognized_build", summary="Custom build or snapshot. Check the distributor's advisories and backports.")
+        return result
+    branch = "{}.{}".format(*observed[:2])
+    data = baseline.get("branches", {}).get(branch)
+    if not data:
+        result.update(status="no_baseline", summary="No reviewed upstream baseline for FFmpeg " + branch + ".")
+        return result
+    latest = ffmpeg_release_number(data["latest"])
+    result.update(latest=data["latest"], releases_source=baseline.get("releases_source"), upstream_base=tag)
+    later = sorted((v for v in data["security_fixes"] if ffmpeg_release_number(v) > observed),
+                   key=ffmpeg_release_number)
+    if later:
+        fixes = sorted({c for v in later for c in data["security_fixes"][v]})
+        sample = ", ".join(fixes[:3])
+        if len(fixes) > 3:
+            sample += " and {} more".format(len(fixes) - 3)
+        result.update(status="later_security_fixes", later_fixes=fixes, fix_releases=later,
+                      summary="Upstream lists later {} security fixes ({}), starting in {}. Check this build for vendor backports.".format(
+                          branch, sample, later[0]))
+    elif observed < latest:
+        result.update(status="behind_branch", summary="An upstream maintenance update is available. No later CVE fixes are listed for this branch in the reviewed data.")
+    elif observed == latest:
+        result.update(status="matches_branch", summary="Matches the reviewed upstream branch release. Build-specific CVE exposure remains unverified.")
+    else:
+        result.update(status="newer_than_catalog", summary="This build reports a release newer than the reviewed branch baseline. Refresh the release data.")
+    if packaged:
+        result["summary"] = "Reported upstream base {}. ".format(tag) + result["summary"]
+    if data.get("listed_on_downloads") is False:
+        result["summary"] += " This branch appears only in the upstream archive. Confirm continued support for this build."
+    result["summary"] += " Branch baseline {} as of {}.".format(data["latest"], baseline["reviewed"])
+    return result
+
+
 def select_apps(catalog, names):
     apps = catalog["applications"]
     if names:
@@ -3301,6 +3570,8 @@ def select_apps(catalog, names):
     for app in apps.values():
         if "ffmpeg_policy" in app:
             validate_ffmpeg_policy(app["ffmpeg_policy"])
+        if "ffmpeg_releases" in app:
+            validate_ffmpeg_releases(app["ffmpeg_releases"])
         for rule in app.get("advisories", []):
             validate_advisory(rule, app.get("version_scheme"))
         for value in app["module_names"] + app["executables"]:

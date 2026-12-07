@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import inventory
@@ -55,6 +56,68 @@ class FfmpegReviewTest(unittest.TestCase):
         self.assertEqual(self.assess([])["security_status"], "review_required")
         self.assertEqual(inventory.ffmpeg_assessment({}, self.app)[0]["status"], "review_required")
         self.assertEqual(inventory.ffmpeg_assessment({"bundled_libraries": []}, self.app)[0]["status"], "review_required")
+
+    def test_bundled_helper_version_without_hash_policy_in_all_reports(self):
+        app = self.catalog["applications"]["tecplot"]
+        version = "7.1.99-site.3"
+        probe = {"status": "ok", "version": version}
+        cli = self.artifact("ffmpeg", "d" * 64, component_name="ffmpeg", version_probe=probe)
+        library = self.artifact("libavcodec.so.61", "e" * 64, component_name="libavcodec")
+        record = {"module": "tecplot/2025.1", "module_version": "2025.1", "availability": "visible",
+                  "show_status": "ok", "bundled_libraries": [{"root": self.root, "status": "complete", "files": [library, cli]}]}
+        snap = {"system": "radar", "status": "ok", "applications": {"tecplot": {"discovery_status": "ok", "records": [record]}}}
+        release = {"status": "unrecognized_build", "summary": "Verify this vendor build.", "reviewed": "2026-12-07",
+                   "source": "https://ffmpeg.org/security.html"}
+        with tempfile.TemporaryDirectory() as directory, contextlib.redirect_stdout(io.StringIO()), \
+                patch.object(inventory, "ffmpeg_release_review", return_value=release) as check:
+            out = Path(directory)
+            inventory.report([snap], {"tecplot": app}, self.catalog, out)
+            for name in ("report.md", "report.txt", "report.html"):
+                report = (out / name).read_text()
+                for value in (version, cli["path"], release["summary"], release["source"], "No site checksum policy configured"):
+                    self.assertIn(value, report)
+                self.assertNotIn("absent from", report)
+            self.assertTrue(all(c[0][0] == version for c in check.call_args_list))
+            assessment, = json.loads((out / "assessment.json").read_text())["records"]
+            self.assertEqual(assessment["security_findings"], [])
+            self.assertEqual(assessment["security_status"], "inventory_only")
+            so, helper = assessment["ffmpeg_review"]["roots"][0]["files"]
+            self.assertEqual(helper["release_review"], release)
+            self.assertEqual(so["hash_assessment"], "not_configured")
+            self.assertNotIn("version_probe", so)
+            with (out / "bundled-libraries.csv").open() as csvfile:
+                so, helper = list(csv.DictReader(csvfile))
+            self.assertEqual(helper["ffmpeg_cli_version"], version)
+            self.assertEqual(so["ffmpeg_cli_version"], "")
+
+    def test_version_with_later_fixes_and_affected_hash(self):
+        cli = self.artifact("ffmpeg", "a" * 64, version_probe={"status": "ok", "version": "7.1.2"})
+        alias = dict(cli, path=self.root + "/bin/ffmpeg", component_name="ffmpeg")
+        release = {"status": "later_security_fixes", "summary": "Later branch releases list security fixes.",
+                   "source": "https://ffmpeg.org/security.html", "reviewed": "2026-12-07"}
+        with patch.object(inventory, "ffmpeg_release_review", return_value=release):
+            result = self.assess([cli, alias])
+        self.assertEqual(result["security_status"], "affected")
+        self.assertEqual(result["ffmpeg_review"]["file_status"], "affected")
+        findings = [(f["id"], f["status"]) for f in result["security_findings"]]
+        self.assertEqual(findings, [("BUNDLED-FFMPEG", "affected"), ("FFMPEG-RELEASE", "review_required")])
+        fields = inventory.ffmpeg_version_fields(result["ffmpeg_review"])
+        self.assertEqual(sum(1 for label, value in fields if label == "FFmpeg CLI version"), 1)
+
+    def test_missing_failed_and_historical_version_evidence(self):
+        so = self.artifact("libavcodec.so.61", "d" * 64)
+        with patch.object(inventory, "ffmpeg_release_review") as check:
+            fields = inventory.ffmpeg_version_fields(self.assess([so])["ffmpeg_review"])
+            self.assertIn("No bundled ffmpeg executable", fields[0][1])
+            old = self.artifact("ffmpeg", "d" * 64, version_hint="4.3.1")
+            failed = dict(old, version_probe={"status": "timeout"})
+            for helper in (old, failed):
+                review = self.assess([helper])["ffmpeg_review"]
+                fields = dict(inventory.ffmpeg_version_fields(review))
+                self.assertIn("embedded banner hint", fields["FFmpeg CLI version"])
+                self.assertNotIn("release_review", review["roots"][0]["files"][0])
+            self.assertEqual(fields["Version check"], "timeout")
+            self.assertFalse(check.called)
 
     def test_matlab_advisory_remains_independent_of_bundled_hash_checks(self):
         app = dict(self.catalog["applications"]["matlab"], ffmpeg_policy=self.app["ffmpeg_policy"])
