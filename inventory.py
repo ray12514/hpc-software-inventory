@@ -33,6 +33,7 @@ SSH_MAX_SECONDS = 7200
 PROBE_STAGES = {"started": "Remote Python started", "avail": "Listing available modules",
                 "spider": "Checking the module hierarchy", "show": "Reading module definition",
                 "load": "Checking module load", "libraries": "Inspecting bundled libraries",
+                "ffmpeg": "Checking Tecplot FFmpeg files",
                 "component_cves": "Checking packaged components with the site vulnerability database"}
 HERE = Path(__file__).resolve().parent
 NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.+/@=-]*$")
@@ -432,6 +433,13 @@ BUNDLE_HELPER_NAME = re.compile(r"^(?:[a-z0-9]+[-_])?(ffmpeg|ffprobe|ffplay|avco
 BUNDLE_FFMPEG_BANNER = re.compile(
     rb"\x00(%s|ffmpeg|ffprobe|ffplay) version n?([0-9]{1,2}\.[0-9]{1,3}(?:\.[0-9]{1,3})?)"
     rb"(?=\x00| Copyright \(c\) )")
+FFMPEG_RUNTIME_DIR = re.compile(
+    r"(?:bin|lib(?:s|32|64|exec)?|sys(?:tem)?|runtime|helpers?|private|\.?plugins?|addons?|tools|ffmpeg|codecs?|"
+    r"third[-_]?party|extern(?:al)?|linux(?:64)?|glnxa64|x86_64|amd64|aarch64)(?:[._-][\w.+-]+)?$", re.I)
+FFMPEG_TEC_EXECUTABLE = re.compile(r"(?:tec360|tecplot(?:360)?)(?:[._-](?:bin|linux(?:64)?|exe))?$", re.I)
+FFMPEG_MAX_ELF_PROBES = 32
+FFMPEG_MAX_DIRECTORIES = 96
+FFMPEG_MAX_ENTRIES = 16000
 
 
 def ffmpeg_component(name):
@@ -720,11 +728,14 @@ def scan_component_cves(root, timeout, files=None):
     return {"status": status, "scanner": "Grype"}
 
 
-def scan_bundled_libraries(root, timeout=30):
+def scan_bundled_libraries(root, timeout=30, ffmpeg_only=False, runtime_dirs=()):
     """Inventory named shared libraries, FFmpeg tools and loadable ELFs, under an observed install root."""
     root = str(root)
-    result = {"root": root, "status": "complete", "files": [], "issues": [], "examined_entries": 0,
+    result = {"root": root, "status": "complete", "scope": "tecplot_ffmpeg" if ffmpeg_only else "full",
+              "files": [], "issues": [], "examined_entries": 0,
               "omitted_issues": 0, "excluded_license_entries": 0}
+    if ffmpeg_only:
+        result["searched_directories"] = []
 
     def issue(path, reason, partial=True):
         if partial:
@@ -758,6 +769,46 @@ def scan_bundled_libraries(root, timeout=30):
     deadline = time.monotonic() + timeout
     hashed, record_bytes, cache = 0, 0, {}
     pending = [str(top)]
+    deferred = []
+    visited = set()
+    runtime_hints = set()
+    optional_probes = 0
+    max_entries = FFMPEG_MAX_ENTRIES if ffmpeg_only else BUNDLE_MAX_ENTRIES
+
+    def allow_optional_probe(directory):
+        nonlocal optional_probes
+        optional_probes += 1
+        if optional_probes == FFMPEG_MAX_ELF_PROBES + 1:
+            issue(directory, "soname_probe_limit", partial=False)
+        return optional_probes <= FFMPEG_MAX_ELF_PROBES
+
+    def add_runtime_dir(directory):
+        # Both the offered path and its physical destination must belong to this product.
+        if (not os.path.isabs(directory) or directory in runtime_hints
+                or not any(os.path.commonpath((prefix, directory)) == prefix for prefix in (str(top), root))):
+            return
+        if len(runtime_hints) >= FFMPEG_MAX_DIRECTORIES:
+            if len(runtime_hints) == FFMPEG_MAX_DIRECTORIES:
+                issue(directory, "runtime_directory_limit")
+                runtime_hints.add(directory)
+            return
+        runtime_hints.add(directory)
+        physical = os.path.realpath(directory)
+        if (bundle_license_path(directory) or os.path.commonpath((str(top), physical)) != str(top)
+                or bundle_license_path(os.path.relpath(physical, str(top)))
+                or physical in visited or physical in pending):
+            return
+        try:
+            if stat.S_ISDIR(os.stat(physical).st_mode):
+                pending.append(physical)
+        except (FileNotFoundError, NotADirectoryError):
+            pass
+        except OSError:
+            issue(directory, "unreadable_directory")
+
+    if ffmpeg_only:
+        for directory in runtime_dirs:
+            add_runtime_dir(directory)
 
     def record(item):
         nonlocal record_bytes
@@ -781,7 +832,7 @@ def scan_bundled_libraries(root, timeout=30):
         try:
             # Most files in a MATLAB tree are scripts or data. Check magic
             # against the open parent, avoiding repeated full path resolution.
-            if not shared and not family and link_target is None and os.open in os.supports_dir_fd:
+            if not shared and not family and link_target is None and directory_fd is not None and os.open in os.supports_dir_fd:
                 fd = os.open(os.path.basename(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
                              dir_fd=directory_fd)
                 with os.fdopen(fd, "rb") as probe:
@@ -801,6 +852,22 @@ def scan_bundled_libraries(root, timeout=30):
                 family = family or ffmpeg_component(elf.get("soname", ""))
                 if family:
                     item.update(component="ffmpeg", component_name=family)
+                if ffmpeg_only:
+                    dependencies = [dep for dep in elf["needed"] if ffmpeg_component(dep)]
+                    if not family and not dependencies:
+                        return None
+                    if dependencies:
+                        origin = os.path.dirname(real)
+                        for dep in dependencies:
+                            if os.path.isabs(dep):
+                                add_runtime_dir(os.path.dirname(dep))
+                        for directory in elf["runpath"] or elf["rpath"]:
+                            if directory == "$ORIGIN" or directory.startswith("$ORIGIN/"):
+                                directory = origin + directory[7:]
+                            elif directory == "${ORIGIN}" or directory.startswith("${ORIGIN}/"):
+                                directory = origin + directory[9:]
+                            if "$" not in directory:
+                                add_runtime_dir(directory)
                 if not shared and elf.get("object") == "shared":
                     item["kind"] = "shared_library"
                 if elf["status"] != "not_elf":
@@ -855,7 +922,10 @@ def scan_bundled_libraries(root, timeout=30):
                     item["version_hint"] = hint
                 cache[key] = {"elf": elf, "sha256": digest, "helper": helper, "version_hint": hint}
         except (OSError, ValueError):
-            issue(path, "unreadable_or_changed")
+            required = not ffmpeg_only or family or FFMPEG_TEC_EXECUTABLE.fullmatch(os.path.basename(path))
+            issue(path, "unreadable_or_changed", partial=bool(required))
+            if not required:
+                return None
             if not shared and not family:
                 return None
             item.pop("sha256", None)
@@ -863,8 +933,25 @@ def scan_bundled_libraries(root, timeout=30):
             item["status"] = "unreadable"
         return item
 
-    while pending:
+    while pending or deferred:
+        if not pending:
+            # All named files in the known directories were checked first. A
+            # deferred consumer can identify another in-product runtime directory.
+            if time.monotonic() >= deadline:
+                issue(str(top), "time_limit")
+                return result
+            item = inspect(*deferred.pop(), directory_fd=None)
+            if item and not record(item):
+                return result
+            continue
         directory = pending.pop()
+        if ffmpeg_only:
+            if directory in visited:
+                continue
+            if len(visited) >= FFMPEG_MAX_DIRECTORIES:
+                issue(directory, "runtime_directory_limit")
+                return result
+            visited.add(directory)
         children = []
         try:
             if os.path.realpath(directory) != directory or os.stat(directory).st_dev != base.st_dev:
@@ -877,8 +964,11 @@ def scan_bundled_libraries(root, timeout=30):
                     issue(directory, "directory_moved_or_mount")
                     continue
                 entries = resources.enter_context(os.scandir(directory))
+                if ffmpeg_only:
+                    result["searched_directories"].append(directory)
+                    result["searched_directories"].sort()
                 for entry in entries:
-                    if result["examined_entries"] >= BUNDLE_MAX_ENTRIES or len(result["files"]) >= BUNDLE_MAX_FILES:
+                    if result["examined_entries"] >= max_entries or len(result["files"]) >= BUNDLE_MAX_FILES:
                         issue(directory, "entry_or_record_limit")
                         return result
                     if time.monotonic() >= deadline:
@@ -890,35 +980,60 @@ def scan_bundled_libraries(root, timeout=30):
                         result["excluded_license_entries"] += 1
                         continue
                     raw_link, real = None, path
+                    required = True
                     try:
-                        raw_link = os.readlink(path) if entry.is_symlink() else None
+                        is_link = entry.is_symlink()
+                        if ffmpeg_only and not is_link:
+                            runtime_name = FFMPEG_RUNTIME_DIR.fullmatch(entry.name)
+                            direct = ffmpeg_component(entry.name) or FFMPEG_TEC_EXECUTABLE.fullmatch(entry.name)
+                            if not (runtime_name or direct or BUNDLE_SHARED_NAME.search(entry.name) or "." not in entry.name
+                                    or entry.name.lower().endswith((".plugin", ".bundle", ".engine"))):
+                                continue
+                            if entry.is_dir(follow_symlinks=False):
+                                if not runtime_name:
+                                    continue
+                            elif not direct and not allow_optional_probe(directory):
+                                continue
+                        raw_link = os.readlink(path) if is_link else None
                         real = os.path.realpath(path) if raw_link is not None else path
+                        if ffmpeg_only:
+                            direct = ffmpeg_component(entry.name) or ffmpeg_component(real) or FFMPEG_TEC_EXECUTABLE.fullmatch(entry.name)
+                            required = bool(direct or FFMPEG_RUNTIME_DIR.fullmatch(entry.name))
                         inside = os.path.commonpath([str(top), real]) == str(top)
                         if not inside or bundle_license_path(os.path.relpath(real, str(top))):
                             reason = "outside_root" if not inside else "excluded_license_target"
-                            issue(path, reason)
+                            issue(path, reason, partial=required)
                             info = None
                         else:
                             info = entry.stat(follow_symlinks=True)
                             reason = "non_regular"
                         if info is not None and info.st_dev != base.st_dev:
-                            issue(path, "mount_boundary")
+                            issue(path, "mount_boundary", partial=required)
                             continue
                         if info is not None and stat.S_ISDIR(info.st_mode):
-                            if raw_link is not None:
+                            if ffmpeg_only and raw_link is not None:
+                                if FFMPEG_RUNTIME_DIR.fullmatch(entry.name):
+                                    add_runtime_dir(path)
+                            elif raw_link is not None:
                                 issue(path, "internal_directory_link", partial=False)
                             else:
                                 children.append(path)
                             continue
                         if info is not None and stat.S_ISREG(info.st_mode):
+                            if ffmpeg_only and not direct:
+                                if not is_link or allow_optional_probe(directory):
+                                    deferred.append((path, real, info, raw_link))
+                                continue
                             item = inspect(path, real, info, raw_link, directory_fd)
                             if item and not record(item):
                                 return result
                             continue
                     except OSError as exc:
                         reason = {errno.ENOENT: "dangling", errno.ELOOP: "symlink_loop"}.get(exc.errno, "unreadable")
-                        issue(path, reason)
-                    family = ffmpeg_component(entry.name)
+                        issue(path, reason, partial=required)
+                    family = ffmpeg_component(entry.name) or (ffmpeg_only and ffmpeg_component(real))
+                    if ffmpeg_only and not family:
+                        continue
                     if family or BUNDLE_SHARED_NAME.search(entry.name):
                         if reason == "non_regular":
                             issue(path, reason)
@@ -1025,8 +1140,9 @@ def matlab_metadata_candidates(roots, unresolved=None):
 
 
 def collect(system, applications, module_init="", resolve=False, spider=False, timeout=30,
-            progress=None, bundled_libs=False, component_cves=False, bundle_timeout=60):
+            progress=None, bundled_libs=False, component_cves=False, bundle_timeout=60, ffmpeg_only=False):
     bundled_libs = bundled_libs or component_cves
+    ffmpeg_only = ffmpeg_only and not bundled_libs
     scanned_roots = {}
     result = {"schema": SCHEMA, "system": system, "platform": sys.platform, "collected_at": now(), "status": "ok",
               "scope": "current module environment", "resolution_enabled": resolve, "symlink_traces_collected": True,
@@ -1066,6 +1182,8 @@ def collect(system, applications, module_init="", resolve=False, spider=False, t
         if base is not None:
             product_bases[name] = base
     for app_id, app in applications.items():
+        scheme = app.get("version_scheme")
+        check_ffmpeg = ffmpeg_only and scheme == "tecplot"
         app_result = {"records": [], "discovery_status": status, "defaults": [], "spider_status": "not_requested"}
         result["applications"][app_id] = app_result
         if status != "ok":
@@ -1108,7 +1226,7 @@ def collect(system, applications, module_init="", resolve=False, spider=False, t
             if resolve:
                 if progress:
                     progress("load", name)
-                item["resolution"] = resolve_module(name, app, module_init, timeout, loader_context=bundled_libs)
+                item["resolution"] = resolve_module(name, app, module_init, timeout, loader_context=bundled_libs or check_ffmpeg)
             candidates = list(roots) + [r["path"] for r in item.get("resolution", {}).get("roots", [])]
             for e in exe + item.get("resolution", {}).get("executables", []):
                 if e["evidence"] == "preexisting_path":
@@ -1120,35 +1238,63 @@ def collect(system, applications, module_init="", resolve=False, spider=False, t
                     if parent.name == "bin":
                         candidates.append(str(parent.parent))
             item["install_roots"] = [file_info(p) for p in dict.fromkeys(candidates)]
-            if app.get("version_scheme") == "matlab":
+            if scheme == "matlab":
                 unresolved_metadata = []
                 metadata = matlab_metadata_candidates(candidates, unresolved_metadata)
                 if unresolved_metadata:
                     item["unresolved_metadata_paths"] = unresolved_metadata
                 item["product_metadata_candidates"] = metadata
                 item["product_metadata"] = metadata[0] if metadata else {}
-            if bundled_libs and app.get("version_scheme") in ("matlab", "tecplot"):
+            if check_ffmpeg or (bundled_libs and scheme in ("matlab", "tecplot")):
+                stage = "ffmpeg" if check_ffmpeg else "libraries"
                 if progress:
-                    progress("libraries", name)
+                    progress(stage, name)
                 scans = []
                 for root_index, root in enumerate(product_bundle_roots(item, app), 1):
-                    if root not in scanned_roots:
+                    runtime_dirs = tecplot_runtime_dirs(root, item) if check_ffmpeg else ()
+                    key = (root, runtime_dirs)
+                    if key not in scanned_roots:
                         suffix = "/" + str(root_index) if root_index > 1 else ""
                         if progress and suffix:
-                            progress("libraries" + suffix, name)
-                        scan = scan_bundled_libraries(root, timeout=bundle_timeout)
+                            progress(stage + suffix, name)
+                        if check_ffmpeg:
+                            scan = scan_bundled_libraries(root, timeout=bundle_timeout, ffmpeg_only=True, runtime_dirs=runtime_dirs)
+                        else:
+                            scan = scan_bundled_libraries(root, timeout=bundle_timeout)
                         if component_cves and scan["status"] in ("complete", "partial"):
                             if progress:
                                 progress("component_cves" + suffix, name)
                             scan["component_cves"] = scan_component_cves(scan["root"], bundle_timeout, scan["files"])
-                        scanned_roots[root] = scan
-                    scans.append(scanned_roots[root])
+                        scanned_roots[key] = scan
+                    scans.append(scanned_roots[key])
                 item["bundled_libraries"] = scans
-                item["ffmpeg_loader_evidence"] = ffmpeg_loader_evidence(scans, item.get("resolution", {}))
-    if bundled_libs:
+                if bundled_libs:
+                    item["ffmpeg_loader_evidence"] = ffmpeg_loader_evidence(scans, item.get("resolution", {}))
+    if bundled_libs or ffmpeg_only:
         result["bundled_libraries_requested"] = True
         result["component_cves_requested"] = component_cves
+        result["library_scan_scope"] = "tecplot_ffmpeg" if ffmpeg_only else "full"
     return result
+
+
+def tecplot_runtime_dirs(root, record):
+    """Translate module runtime directories under an observed install alias to its physical root."""
+    roots = {root}
+    roots.update(r["path"] for r in record.get("install_roots", []) if r.get("realpath") == root)
+    resolution = record.get("resolution", {})
+    directories = list(resolution.get("ld_library_path", []))
+    for exe in record.get("executables", []) + resolution.get("executables", []):
+        if exe.get("realpath") and exe.get("evidence") != "preexisting_path":
+            directories.append(os.path.dirname(exe["realpath"]))
+    selected = set()
+    for directory in directories:
+        if not os.path.isabs(directory) or ".." in Path(directory).parts:
+            continue
+        for alias in roots:
+            relative = os.path.relpath(directory, alias)
+            if relative != "." and ".." not in Path(relative).parts:
+                selected.add(os.path.join(root, relative))
+    return tuple(sorted(selected))
 
 
 def product_bundle_roots(record, app):
@@ -1527,7 +1673,7 @@ def ffmpeg_loader_finding(record, roots):
         reasons.append("Static lookup reached its evidence limit.")
     resolution = record.get("resolution") or {}
     if resolution.get("status") != "ok" or "ld_library_path" not in resolution:
-        reasons.append("The module's loaded library search path is unavailable. Rerun the fleet command and check the module load result.")
+        reasons.append("The module's loaded library search path is unavailable. Rerun the fleet command with --bundled-libs and check the module load result.")
     elif resolution.get("ld_library_path_omitted"):
         reasons.append("The captured module library search path is incomplete.")
     if not reasons:
@@ -1576,7 +1722,8 @@ def ffmpeg_assessment(record, app):
                     state = "approved"
             files.append({"path": item.get("path"), "realpath": item.get("realpath"), "sha256": digest,
                           "observation": item.get("status"), "hash_assessment": state})
-        roots.append({"root": scan.get("root"), "scan_status": scan.get("status", "unknown"), "files": files})
+        roots.append({"root": scan.get("root"), "scan_status": scan.get("status", "unknown"),
+                      "scope": scan.get("scope", "full"), "files": files})
 
     states = [item["hash_assessment"] for scan in roots for item in scan["files"]]
     incomplete = (not roots or any(scan["scan_status"] != "complete" or not scan["files"] for scan in roots)
@@ -1593,6 +1740,9 @@ def ffmpeg_assessment(record, app):
             action = "Rerun the fleet command to inventory this module's FFmpeg files."
         elif not roots:
             action = "Verify this module's installation root and rerun the fleet command."
+        elif not states and all(s["scope"] == "tecplot_ffmpeg" and s["scan_status"] == "complete" for s in roots):
+            action = ("No FFmpeg artifact was observed in the selected Tecplot directories. "
+                      "For an expected copy in a different location, inspect this system with --bundled-libs.")
         elif not states and all(s["scan_status"] == "complete" for s in roots):
             action = "No named FFmpeg files were identified in the scanned trees. Verify the vendor manifest and loader dependencies."
         else:
@@ -2036,11 +2186,11 @@ def stream_ssh(ssh, interactive, timeout, module_names, log_pipe=None, progress_
             payload = raw[len(STAGE):].decode("ascii", "replace")
             name, separator, module = payload.partition("\t")
             name, indexed, root_index = name.partition("/")
-            if indexed and (name not in ("libraries", "component_cves") or not re.fullmatch(r"[1-9][0-9]{0,3}", root_index)):
+            if indexed and (name not in ("ffmpeg", "libraries", "component_cves") or not re.fullmatch(r"[1-9][0-9]{0,3}", root_index)):
                 return
             if name not in PROBE_STAGES or (not stage and name != "started"):
                 return
-            per_module = name in ("load", "show", "libraries", "component_cves")
+            per_module = name in ("load", "show", "ffmpeg", "libraries", "component_cves")
             if bool(separator) != per_module or (per_module and (not NAME.fullmatch(module)
                                                                  or not module_base(module, module_names))):
                 return
@@ -2134,6 +2284,14 @@ def remote_probe_command(config, configured_python=None, login_shell=True):
     return " ".join(shlex.quote(argument) for argument in arguments)
 
 
+def fleet_scan_options(args):
+    component_cves = getattr(args, "component_cves", False)
+    full = getattr(args, "bundled_libs", False) or component_cves
+    timeout = getattr(args, "bundle_timeout", None)
+    return {"ffmpeg_only": args.resolve and not full, "bundled_libs": full, "component_cves": component_cves,
+            "bundle_timeout": timeout if timeout is not None else (300 if full else 15)}
+
+
 def remote(system, site, applications, args):
     host, python = ssh_settings(system, site)
     # The remote probe only needs discovery selectors. Keep local policy digests
@@ -2142,9 +2300,9 @@ def remote(system, site, applications, args):
                  for k, a in applications.items()}
     config = {"system": system, "applications": selectors, "module_init": site.get("module_init", ""),
               "resolve": args.resolve, "spider": args.spider, "timeout": args.module_timeout}
-    component_cves = getattr(args, "component_cves", False)
-    if getattr(args, "bundled_libs", False) or component_cves:
-        config.update(bundled_libs=True, component_cves=component_cves, bundle_timeout=getattr(args, "bundle_timeout", 60))
+    scan_options = fleet_scan_options(args)
+    if scan_options["bundled_libs"] or scan_options["ffmpeg_only"]:
+        config.update(scan_options)
     login_shell = getattr(args, "login_shell", None)
     if login_shell is None:
         login_shell = site.get("login_shell", True)
@@ -2192,8 +2350,9 @@ def remote(system, site, applications, args):
                 return result
     print("  " + SSH_HINTS[status], file=sys.stderr, flush=True)
     result = failed(system, status, applications)
-    if config.get("bundled_libs"):
-        result.update(bundled_libraries_requested=True, component_cves_requested=component_cves)
+    if config.get("bundled_libs") or config.get("ffmpeg_only"):
+        result.update(bundled_libraries_requested=True, component_cves_requested=config["component_cves"],
+                      library_scan_scope="tecplot_ffmpeg" if config["ffmpeg_only"] else "full")
     return result
 
 
@@ -2287,6 +2446,28 @@ def no_security_actions(records):
     return "No catalog actions identified in the collected evidence. See coverage by system below."
 
 
+def library_scope_notes(snapshots):
+    """Describe the requested coverage independently of whether each host was reached."""
+    modes = {}
+    for snap in snapshots:
+        scope = snap.get("library_scan_scope")
+        if scope is None and snap.get("bundled_libraries_requested"):
+            scope = "full"  # Snapshots predating the targeted scan used a full native inventory.
+        if scope == "tecplot_ffmpeg":
+            note = ("Routine scope covers Simulink evidence for MATLAB and FFmpeg in selected Tecplot directories. "
+                    "The FFmpeg check prioritizes known filenames and samples additional candidates by shared-library name. "
+                    "Other native libraries and package CVEs are outside this check.")
+        elif scope == "full":
+            note = ("Full native inventory requested. " +
+                    ("Package CVE matching requested." if snap.get("component_cves_requested")
+                     else "Package CVE matching was skipped."))
+        else:
+            continue
+        modes[note] = modes.get(note, 0) + 1
+    return [note if count == len(snapshots) else "{} of {} systems: {}".format(count, len(snapshots), note)
+            for note, count in modes.items()]
+
+
 def security_path_fields(finding):
     """Format only path evidence saved on the collecting system."""
     if finding.get("component") == "ffmpeg":
@@ -2373,6 +2554,9 @@ def component_cve_report_lines(snapshots, apps, summary_only=False):
     root_count = coverage_gaps = candidates = observed_native = unidentified_native = 0
     brief = []
     for snap in snapshots:
+        if not snap.get("component_cves_requested"):
+            lines.extend(["", "### " + markdown_literal(snap["system"]), "", "Package scanning was not requested."])
+            continue
         groups = {}
         missing = []
         for app, product in snap.get("applications", {}).items():
@@ -2462,8 +2646,8 @@ def ffmpeg_report_lines(records):
         return []
     lines = ["", "## Bundled FFmpeg evidence", "",
              "Each hash decision applies to one observed artifact and the site's configured policy. "
-             "The library inventory is in `bundled-libraries.csv`. See `ffmpeg_loader_evidence` in "
-             "`snapshot.json` for declared dependencies and static loader candidates. Runtime selection requires separate evidence."]
+             "The file inventory is in `bundled-libraries.csv`. Full native scans also record declared "
+             "dependencies and static loader candidates in `snapshot.json`. Runtime selection requires separate evidence."]
     labels = {"affected": "site-listed affected file", "unverified": "unverified file",
               "unmatched": "SHA-256 absent from the site policy", "approved": "site-approved SHA-256"}
     for row in reviewed:
@@ -2478,8 +2662,9 @@ def ffmpeg_report_lines(records):
             lines.append("No installation root was scanned for this module.")
         for scan in review["roots"]:
             files = scan["files"]
+            scope = "selected Tecplot directories" if scan.get("scope") == "tecplot_ffmpeg" else "full native inventory"
             lines.append("- " + markdown_literal(scan["root"]) + " — " + markdown_literal(scan["scan_status"])
-                         + ", {} FFmpeg artifact paths.".format(len(files)))
+                         + " ({}), {} FFmpeg artifact paths.".format(scope, len(files)))
             examples = sorted(files, key=lambda item: (list(labels).index(item["hash_assessment"]), item["path"] or ""))
             for item in examples[:4]:
                 lines.append("  - " + markdown_literal(item["path"]) + " — " + labels[item["hash_assessment"]]
@@ -2575,6 +2760,7 @@ def html_report(records, summary, apps, catalog, snapshots):
                             esc(finding["action"]), evidence])
     security = (table(["System", "Module", "Assessment", "Advisory", "Action", "Filesystem evidence"], actions)
                 if actions else "<p>" + esc(no_security_actions(records)) + "</p>")
+    security = "".join("<p>" + esc(note) + "</p>" for note in library_scope_notes(snapshots)) + security
     package_summary, _ = component_cve_report_lines(snapshots, apps, summary_only=True)
     if package_summary:
         security = ("<p>" + esc(package_summary) + ' <a href="report.md">Review package evidence in report.md</a>.</p>'
@@ -2703,6 +2889,8 @@ def terminal_report(snapshots, apps, catalog, width=100, color=False):
     add("Release and update comparisons are evidence-based; unknowns are not patch certification.", tone="muted")
     add()
     add("SECURITY ACTIONS", tone="heading")
+    for note in library_scope_notes(snapshots):
+        add(note)
     package_summary, package_details = component_cve_report_lines(snapshots, apps, summary_only=True)
     if package_summary:
         add(package_summary + " See the packaged-component evidence in report.md.")
@@ -2872,7 +3060,7 @@ def width_arg(value):
 def write_bundled_manifest(path, snapshots, apps):
     fields = ("system application module root scan_status kind component path realpath "
               "file_status sha256 version_hint symlink_target soname needed rpath runpath elf_status "
-              "package_evidence_status versioned_packages").split()
+              "package_evidence_status versioned_packages scan_scope").split()
     with path.open("w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=fields)
         writer.writeheader()
@@ -2881,7 +3069,8 @@ def write_bundled_manifest(path, snapshots, apps):
                 for record in snapshot.get("applications", {}).get(app_id, {}).get("records", []):
                     for scan in record.get("bundled_libraries", []):
                         common = {"system": snapshot["system"], "application": app_id, "module": record["module"],
-                                  "root": scan.get("root"), "scan_status": scan.get("status")}
+                                  "root": scan.get("root"), "scan_status": scan.get("status"),
+                                  "scan_scope": scan.get("scope", "full")}
                         evidence = scan.get("component_cves", {}).get("native_file_evidence", {}).get("packages_by_realpath")
                         for item in scan.get("files", []):
                             elf = item.get("elf", {})
@@ -2916,6 +3105,8 @@ def report(snapshots, apps, catalog, dest, show_terminal=False, width=None, colo
     lines = ["# Application module inventory", "", "Vendor release baseline reviewed: " + catalog.get("reviewed", "unknown"), "",
              "Release and maintenance comparisons use the reviewed vendor baselines. Security findings use the advisory rules in the catalog. Module labels and installation-path hints are provisional.", "",
              "## Security actions", ""]
+    for note in library_scope_notes(snapshots):
+        lines.extend([note, ""])
     package_summary, package_lines = component_cve_report_lines(snapshots, apps)
     if package_summary:
         lines.extend([package_summary + " [Package scan evidence](#packaged-component-advisory-candidates).", ""])
@@ -3048,7 +3239,12 @@ def bundle_hash_diff(left, right):
     # Missing files or digests can reflect a different scan budget or collector.
     # Only two direct observations at the same path can establish a replacement.
     changed = sorted(key for key in common if before[key]["sha256"] != after[key]["sha256"])
-    complete = (before.keys() == after.keys()
+    def scope(scans):
+        return {(scan.get("root"), scan.get("scope", "full"),
+                 tuple(sorted(scan.get("searched_directories", []))) if scan.get("scope") == "tecplot_ffmpeg" else ())
+                for scan in scans}
+
+    complete = (before.keys() == after.keys() and scope(left) == scope(right)
                 and all(scan.get("status") == "complete" for scans in (left, right) for scan in scans))
     coverage = {"status": ("not_comparable" if not common else "compared" if complete else "partial"),
                 "before_hashed_paths": len(before), "after_hashed_paths": len(after), "compared_paths": len(common)}
@@ -3173,7 +3369,10 @@ def add_ssh_mode(parser):
 
 class FleetScanMode(argparse.Action):
     def __call__(self, parser, namespace, values, option_string=None):
-        namespace.resolve = namespace.bundled_libs = namespace.component_cves = self.const
+        if option_string in ("--bundled-libs", "--component-cves"):
+            namespace.bundled_libs = True
+        if option_string == "--component-cves":
+            namespace.component_cves = True
 
 
 def parser():
@@ -3190,13 +3389,14 @@ def parser():
         q.add_argument("--width", type=width_arg, help="terminal columns (48-240; otherwise detect terminal width)")
         q.add_argument("--color", choices=("auto", "always", "never"), default="auto", help="terminal styling; report.txt is always plain text")
         if name in ("collect", "fleet"):
-            q.set_defaults(resolve=True, bundled_libs=True, component_cves=True)
+            q.set_defaults(resolve=True, bundled_libs=False, component_cves=False)
             scan = q.add_mutually_exclusive_group()
-            scan.add_argument("--discovery-only", action=FleetScanMode, nargs=0, const=False,
+            scan.add_argument("--discovery-only", dest="resolve", action="store_false",
                               help="read module definitions without loading modules or scanning installation trees")
             scan.add_argument("--resolve", "--bundled-libs", "--component-cves", action=FleetScanMode,
-                              nargs=0, const=True, dest="full_scan",
-                              help="load modules and inspect installed files with the local vulnerability database (default)")
+                              nargs=0, dest="scan_mode",
+                              help="--resolve keeps the default Simulink and focused Tecplot FFmpeg checks; "
+                                   "--bundled-libs inventories both native trees; --component-cves also runs Grype")
         elif name == "local":
             q.add_argument("--resolve", action="store_true", help="load selected modules in isolated child shells; never run apps")
             q.add_argument("--bundled-libs", action="store_true",
@@ -3204,8 +3404,9 @@ def parser():
             q.add_argument("--component-cves", action="store_true",
                            help="also run the site's installed Grype with its local database; implies --bundled-libs")
         if name not in ("report", "terminal"):
-            q.add_argument("--bundle-timeout", type=positive_seconds, default=60 if name == "local" else 300,
-                           help="seconds per install root for each library or CVE scan (default %(default)s)")
+            q.add_argument("--bundle-timeout", type=positive_seconds, default=60 if name == "local" else None,
+                           help="seconds per install root for each scan (default 60)" if name == "local" else
+                                "seconds per install root for each scan (default 15 for focused checks, 300 for full audits)")
             q.add_argument("--spider", action="store_true", help="also discover Lmod hidden hierarchy names")
             q.add_argument("--module-timeout", type=int, default=30)
         if name == "local":
@@ -3289,7 +3490,7 @@ def main():
                     print_ssh_settings(settings, local, sys.stderr)
                 if local:
                     snapshot = collect(system, apps, site.get("module_init"), args.resolve, args.spider, args.module_timeout,
-                                       bundled_libs=args.bundled_libs, component_cves=args.component_cves, bundle_timeout=args.bundle_timeout)
+                                       **fleet_scan_options(args))
                     snapshot["transport"] = "local"
                 else:
                     snapshot = remote(system, site, apps, args)

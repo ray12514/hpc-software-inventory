@@ -15,15 +15,22 @@ inv = fixtures.inv
 
 
 class FleetSecurityDefaultsTest(unittest.TestCase):
-    def test_both_fleet_commands_enable_all_checks_and_preserve_existing_flags(self):
+    def test_routine_scans_and_opt_in_audits(self):
         parser = inv.parser()
         for command in ("collect", "fleet"):
             base = [command, "--out", "unused"]
-            for extra in ([], ["--resolve", "--bundled-libs", "--component-cves"]):
+            for extra, full, grype in (([], False, False), (["--resolve"], False, False),
+                                       (["--bundled-libs"], True, False), (["--component-cves"], True, True),
+                                       (["--component-cves", "--bundled-libs", "--resolve"], True, True)):
                 args = parser.parse_args(base + extra)
-                self.assertTrue(args.resolve and args.bundled_libs and args.component_cves)
+                self.assertTrue(args.resolve)
+                self.assertEqual((args.bundled_libs, args.component_cves), (full, grype))
                 self.assertIsNone(args.host_timeout)
-                self.assertEqual(args.bundle_timeout, 300)
+                opts = inv.fleet_scan_options(args)
+                self.assertEqual(opts["bundle_timeout"], 300 if full else 15)
+                self.assertEqual(opts["ffmpeg_only"], not full)
+                override = parser.parse_args(base + ["--bundle-timeout", "9"] + extra)
+                self.assertEqual(inv.fleet_scan_options(override)["bundle_timeout"], 9)
             args = parser.parse_args(base + ["--discovery-only", "--host-timeout", "42"])
             self.assertFalse(args.resolve or args.bundled_libs or args.component_cves)
             self.assertEqual(args.host_timeout, 42)
@@ -40,18 +47,25 @@ class FleetSecurityDefaultsTest(unittest.TestCase):
         config.write_text(json.dumps({"systems": {"radar": {"transport": "local", "module_init": str(fixture.init)}}}))
         out = fixture.root / "report"
         library = fixture.tec / "bin" / "libavcodec.so.62"
-        command = ["inventory.py", "fleet", "--systems", str(config), "--out", str(out), "--app", "tecplot"]
-        scanner_status = {"status": "scanner_unavailable", "scanner": "Grype"}
+        command = ["inventory.py", "fleet", "--systems", str(config), "--out", str(out)]
         for content in (b"original site library", b"site replacement"):
             library.write_bytes(content)
             terminal = io.StringIO()
             with patch.object(sys, "argv", command), contextlib.redirect_stdout(terminal), \
                     contextlib.redirect_stderr(io.StringIO()), \
-                    patch.object(inv, "scan_component_cves", return_value=scanner_status) as scanner:
+                    patch.object(inv, "scan_component_cves") as scanner, \
+                    patch.object(inv, "scan_bundled_libraries", wraps=inv.scan_bundled_libraries) as native_scan:
                 self.assertEqual(inv.main(), 0)
-            scanner.assert_called_once()
+            scanner.assert_not_called()
+            self.assertEqual(native_scan.call_count, 1)
+            self.assertEqual(native_scan.call_args[0][0], str(fixture.tec.resolve()))
+            self.assertTrue(native_scan.call_args[1]["ffmpeg_only"])
             snap, = json.loads((out / "snapshot.json").read_text())["snapshots"]
-            self.assertTrue(snap["component_cves_requested"] and snap["resolution_enabled"])
+            self.assertTrue(snap["resolution_enabled"])
+            self.assertEqual(snap["library_scan_scope"], "tecplot_ffmpeg")
+            self.assertFalse(snap["component_cves_requested"])
+            self.assertTrue(any(r.get("product_metadata", {}).get("component_evidence", {}).get("simulink")
+                                for r in snap["applications"]["matlab"]["records"]))
             with (out / "bundled-libraries.csv").open() as manifest:
                 row, = [r for r in csv.DictReader(manifest) if r["path"] == str(library.resolve())]
             self.assertEqual(row["sha256"], hashlib.sha256(content).hexdigest())
@@ -71,10 +85,22 @@ class FleetSecurityDefaultsTest(unittest.TestCase):
                 contextlib.redirect_stderr(io.StringIO()):
             snapshot = inv.remote("radar", {"host": "radar"}, {}, args)
         self.assertNotEqual(snapshot["status"], "ok")
-        self.assertTrue(snapshot["bundled_libraries_requested"] and snapshot["component_cves_requested"])
+        self.assertTrue(snapshot["bundled_libraries_requested"])
+        self.assertFalse(snapshot["component_cves_requested"])
+        self.assertEqual(snapshot["library_scan_scope"], "tecplot_ffmpeg")
         config = command.call_args[0][0]
-        self.assertTrue(config["resolve"] and config["bundled_libs"] and config["component_cves"])
-        self.assertEqual(config["bundle_timeout"], 300)
+        self.assertTrue(config["resolve"] and config["ffmpeg_only"])
+        self.assertFalse(config["bundled_libs"] or config["component_cves"])
+        self.assertEqual(config["bundle_timeout"], 15)
+
+    def test_runtime_search_uses_in_root_module_paths_and_observed_aliases(self):
+        root = "/shared/tec/2026"
+        record = {"install_roots": [{"path": "/apps/tec-current", "realpath": root}],
+                  "resolution": {"ld_library_path": ["/apps/tec-current/site-codecs", root + "/site-codecs",
+                                                     root + "/../external", "/apps/tec-current-other/lib"],
+                                 "executables": [{"realpath": root + "/bin.linux/tec360"},
+                                                 {"realpath": root + "/other/bin/unused", "evidence": "preexisting_path"}]}}
+        self.assertEqual(inv.tecplot_runtime_dirs(root, record), (root + "/bin.linux", root + "/site-codecs"))
 
     def test_only_distinct_recognized_stages_extend_the_automatic_timeout(self):
         def result(next_stage, hard_limit=None):

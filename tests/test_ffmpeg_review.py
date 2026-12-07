@@ -64,6 +64,39 @@ class FfmpegReviewTest(unittest.TestCase):
         self.assertIn(("BUNDLED-FFMPEG", "affected"), reasons)
         self.assertIn(("CVE-2026-105043", "review_required"), reasons)
 
+    def test_targeted_report_preserves_file_decision_and_identifies_scope(self):
+        item = self.artifact("libavcodec.so.61", "b" * 64)
+        scan = {"root": self.root, "status": "complete", "scope": "tecplot_ffmpeg", "files": [item]}
+        record = {"module": "tecplot/2025.1", "module_version": "2025.1", "availability": "visible",
+                  "show_status": "ok", "bundled_libraries": [scan]}
+        snap = {"system": "radar", "status": "ok", "library_scan_scope": "tecplot_ffmpeg",
+                "bundled_libraries_requested": True, "component_cves_requested": False,
+                "applications": {"tecplot": {"discovery_status": "ok", "records": [record]}}}
+        with tempfile.TemporaryDirectory() as directory, contextlib.redirect_stdout(io.StringIO()):
+            out = Path(directory)
+            inventory.report([snap], {"tecplot": self.app}, self.catalog, out)
+            for name in ("report.md", "report.txt", "report.html"):
+                self.assertIn("selected Tecplot directories", " ".join((out / name).read_text().split()))
+            with (out / "bundled-libraries.csv").open() as csvfile:
+                row = next(csv.DictReader(csvfile))
+                self.assertEqual(row["scan_scope"], "tecplot_ffmpeg")
+                self.assertEqual(row["sha256"], item["sha256"])
+            assessment, = json.loads((out / "assessment.json").read_text())["records"]
+            self.assertEqual(assessment["security_findings"], [])
+            self.assertEqual(assessment["ffmpeg_review"]["status"], "approved_files")
+            self.assertEqual(assessment["ffmpeg_review"]["roots"][0]["scope"], "tecplot_ffmpeg")
+        scan["files"] = []
+        review, findings = inventory.ffmpeg_assessment(record, self.app)
+        self.assertEqual(review["status"], "review_required")
+        self.assertIn("--bundled-libs", findings[0]["action"])
+
+    def test_optional_package_scan_only_counts_requested_hosts(self):
+        quick = {"system": "fast", "library_scan_scope": "tecplot_ffmpeg", "component_cves_requested": False}
+        failed = {"system": "deep", "component_cves_requested": True}
+        summary, details = inventory.component_cve_report_lines([quick, failed], {})
+        self.assertIn("1 coverage gap", summary)
+        self.assertIn("Package scanning was not requested.", details)
+
     def test_site_policy_rejects_ambiguous_or_invalid_hashes(self):
         policy = self.app["ffmpeg_policy"]
         inventory.validate_ffmpeg_policy(policy)

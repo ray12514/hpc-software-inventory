@@ -66,6 +66,16 @@ class BundledFileDiffTest(unittest.TestCase):
             row, = change[key]["bundled_file_sha256"]
             self.assertEqual(row["path"], str(self.library))
 
+    def test_full_and_targeted_scan_can_compare_only_observed_paths(self):
+        self.before.pop("scope", None)  # Historical full scan.
+        self.after.update(scope="tecplot_ffmpeg", searched_directories=[str(self.root)])
+        change, = inventory.diff([snapshot(self.before)], [snapshot(self.after)])
+        self.assertEqual(change["bundled_hash_comparison"]["status"], "partial")
+        self.assertIn("bundled_file_sha256", change["changed_fields"])
+        self.before.update(scope="tecplot_ffmpeg", searched_directories=[str(self.root)])
+        change, = inventory.diff([snapshot(self.before)], [snapshot(self.after)])
+        self.assertEqual(change["bundled_hash_comparison"]["status"], "compared")
+
     def test_missing_invalid_or_historical_fingerprints_do_not_indicate_replacement(self):
         for state in ("legacy", "unavailable", "missing_hash", "outside_root", "other_root"):
             with self.subTest(state=state):

@@ -7,7 +7,7 @@ Fleet collection uses the gateway's OpenSSH client to stream the collector to ea
 ## Quick start: pull and run on an HPC system
 
 On each system, use your normal approved network access and log in
-through your usual SSH/PuTTY session. The public repo can be cloned over HTTPS without GitHub credentials; use only your site's approved connectivity and transfer processes. The collector uses the Python standard library. Package CVE matching also needs a site-provided Grype executable and database on each collecting host.
+through your usual SSH/PuTTY session. The public repo can be cloned over HTTPS without GitHub credentials; use only your site's approved connectivity and transfer processes. The routine collector uses the Python standard library. Optional package CVE matching needs a site-provided Grype executable and database on each collecting host.
 
 **If you already have the checkout on its main branch:**
 
@@ -127,7 +127,7 @@ python3 inventory.py fleet --systems systems.json \
 
 `fleet` and `collect` accept the same options. By default they read `systems.json` beside the script. Supply `--systems /path/to/systems.json` to choose another file. Repeat `--system` to select several IDs, or omit it to visit all configured systems in order.
 
-On each host, a standard fleet run loads each visible application module in an isolated shell, inspects native files under the discovered installation roots, and attempts an offline package advisory scan with the site's Grype installation. Check coverage in the report if a root, file, scanner or database is unavailable. Use `--discovery-only` for a lightweight fleet run that skips module loads, bundled-file inventory and package scans. Existing explicit security flags still work. The standalone `local` command retains its opt-in checks.
+The routine fleet command loads visible application modules in isolated shells, checks MATLAB release metadata and the Simulink component, and looks for bundled FFmpeg files in selected Tecplot installation directories. It records observed FFmpeg checksums. This keeps the routine check independent of Grype. Use `--bundled-libs` for a full native-file inventory of both applications, or `--component-cves` for that inventory plus offline Grype matching. Either can be limited to one system with `--system`. Use `--discovery-only` for module discovery without loading modules or searching installed libraries. The standalone `local` command retains its opt-in checks.
 
 From a terminal on the gateway, run the ordinary `fleet` command. It starts the gateway's `ssh` executable as your account and uses your OpenSSH settings for the destination. OpenSSH can show its usual host-key, password, or MFA prompt. If it asks about a new server, verify the fingerprint through the site's trusted channel before accepting. For GitLab CI or cron, fleet automatically selects batch mode when standard input is not a terminal. Use `--batch` to request that mode explicitly. It requires a previously trusted host key and disables SSH prompts.
 
@@ -244,7 +244,7 @@ Each output directory contains:
 | `report.txt` | Primary terminal-first report; plain text, including symbolic-link targets and application/module paths |
 | `report.html` | Standalone, browser-friendly report with summary cards, cross-system review, release/update comparisons and expandable paths; no external assets |
 | `report.md` | Manager-readable security actions, maintenance and release comparisons, and evidence by system and module |
-| `bundled-libraries.csv` | Native libraries and ELF consumers by installation, with observed paths and available FFmpeg fingerprints |
+| `bundled-libraries.csv` | Observed library paths and FFmpeg checksums, with `scan_scope` identifying a focused or full scan. Full scans also include ELF consumers |
 | `inventory.csv` | One row per advertised module; paths, alias targets, product version/update metadata and status, filterable in a spreadsheet |
 | `assessment.json` | Computed system review and rows with release, update, build, and security findings including source, action and confirmed root when available |
 | `snapshot.json` | Raw structured evidence, comparator catalog, full path/symlink and file fingerprint records |
@@ -332,13 +332,13 @@ message. The tool only reports actions. Pass the private file with `--catalog`
 when collecting or running `report` on saved snapshots. MathWorks Bug Reports
 can be filtered by product, release and the **Security Issue** type. [MathWorks Bug Reports FAQ](https://www.mathworks.com/support/bug_reports/faq.html)
 
-### Tecplot and MATLAB bundled FFmpeg
+### Bundled FFmpeg checks
 
-The standard fleet run inspects the files under each discovered Tecplot and MATLAB installation root. For an FFmpeg replacement copied into the original directory, check the component path, resolved target and SHA-256 in the same report. You do not need to supply the `.so` name. Two releases or sites can have the same filename and SONAME but different file contents. Compare each observed digest to the approved or affected build for that file. A symlink pointing outside the product tree is recorded for review.
+The routine fleet run searches selected runtime directories under each verified Tecplot installation root. It checks known FFmpeg filenames first and inspects up to 32 additional candidate files for identifying ELF metadata per root. The default time budget is 15 seconds per root. Look in `snapshot.json` under `searched_directories` and `issues` for the paths visited and limits reached. For an FFmpeg replacement copied into the original directory, check the file path, resolved target and SHA-256 in `bundled-libraries.csv`. You do not need to supply the `.so` name. Two sites can have the same filename and SONAME but different installed bytes. Compare the observed digest to the approved or affected build for that file. An expected copy under an unusual directory can be investigated with `--bundled-libs` on that system.
 
-`bundled-libraries.csv` lists native library files and ELF consumers by system, module and physical installation. For each file, read `package_evidence_status` to see whether the package scanner tied it to versioned package evidence, and `versioned_packages` for the identified names and versions. A package identified elsewhere in the same installation leaves an unmapped `.so` unassessed. An optional `version_hint` identifies an FFmpeg helper whose binary contains a recognizable release banner. Check `snapshot.json` for skipped paths and scan limits. If the report shows a scan deadline was reached, adjust `--bundle-timeout` for those installations.
+With `--bundled-libs`, `bundled-libraries.csv` lists native library files and ELF consumers by system, module and physical installation for both MATLAB and Tecplot. With `--component-cves`, read `package_evidence_status` to see whether the package scanner tied each file to a versioned package, and `versioned_packages` for the identified names and versions. A package identified elsewhere in the same installation leaves an unmapped `.so` unassessed. An optional `version_hint` identifies an FFmpeg helper whose binary contains a recognizable release banner. Check `snapshot.json` for skipped paths and scan limits. If the report shows a scan deadline was reached, adjust `--bundle-timeout` for those installations.
 
-On Linux, `NEEDED` names the shared libraries requested by an ELF file. `RPATH` and `RUNPATH` describe embedded search paths. A successful load check records the exported `LD_LIBRARY_PATH` directories in order, including paths the module added. An external directory from this list is a possible lookup location. For a direct dependency in a normal glibc process, an applicable old-style `RPATH` can take precedence over `LD_LIBRARY_PATH`, while `RUNPATH` follows it. A launcher's changes, runtime plugin selection and the loader cache can affect the actual file used. The inventory reads static evidence. [Linux dynamic loader search rules](https://man7.org/linux/man-pages/man8/ld.so.8.html)
+The full native scan also examines loader dependencies. On Linux, `NEEDED` names the shared libraries requested by an ELF file. `RPATH` and `RUNPATH` describe embedded search paths. A successful load check records the exported `LD_LIBRARY_PATH` directories in order, including paths the module added. An external directory from this list is a possible lookup location. For a direct dependency in a normal glibc process, an applicable old-style `RPATH` can take precedence over `LD_LIBRARY_PATH`, while `RUNPATH` follows it. A launcher's changes, runtime plugin selection and the loader cache can affect the actual file used. The inventory reads static evidence. [Linux dynamic loader search rules](https://man7.org/linux/man-pages/man8/ld.so.8.html)
 
 Tecplot says its 2026 R1 distribution moved from FFmpeg 4.3.1 to 8.1.1 for security fixes. As of December 7, 2026, the FFmpeg download page lists 9.1 as its latest stable release and 8.1.4 as the latest on its 8.1 branch. These branches have different library ABI versions. Use the specific advisory, platform build and vendor-compatible replacement to judge a deployed file. A release label or shared-library major number alone cannot establish whether that build contains a particular fix. [Tecplot 360 release notes](https://tecplot.azureedge.net/products/360/current/360-release-notes.html) · [FFmpeg releases](https://ffmpeg.org/download.html) · [FFmpeg security fixes](https://ffmpeg.org/security.html)
 
@@ -346,10 +346,13 @@ For a reviewed site finding, set `ffmpeg_policy` under the relevant application 
 
 ### Other packaged-component CVEs
 
-The standard fleet run attempts a read-only package advisory check of both products in addition to the native file inventory. On each collecting host, provide the site's Grype executable on `PATH` and a current, pre-provisioned Grype database. For a nondefault database location, export `GRYPE_DB_CACHE_DIR` in the remote login environment. The scanner runs locally against each observed installation root, with database updates, application update checks and external lookups disabled. A gateway-only database cannot serve the other hosts automatically. [Grype directory scan](https://oss.anchore.com/docs/reference/grype/cli/) · [Database configuration](https://oss.anchore.com/docs/reference/grype/configuration/)
+Add `--component-cves` when you need a read-only package advisory check of both products, including the full native file inventory. On each collecting host, provide the site's Grype executable on `PATH` and a current, pre-provisioned Grype database. For a nondefault database location, export `GRYPE_DB_CACHE_DIR` in the remote login environment. The scanner runs locally against each observed installation root, with database updates, application update checks and external lookups disabled. A gateway-only database cannot serve the other hosts automatically. [Grype directory scan](https://oss.anchore.com/docs/reference/grype/cli/) · [Database configuration](https://oss.anchore.com/docs/reference/grype/configuration/)
 
 ```bash
-# Equivalent security collection for the standalone local command
+# Optional package scan for one fleet target
+python3 inventory.py fleet --systems systems.json --system radar --component-cves --out reports/radar-packages
+
+# Equivalent standalone local collection
 python3 inventory.py local --system radar --resolve --component-cves --out reports/radar
 ```
 
@@ -423,7 +426,7 @@ fields to detect those changes. The diff distinguishes newly listed modules,
 no-longer-listed modules, changed evidence, incomplete inspections, and
 unchanged observed evidence.
 
-The snapshot diff uses hashes for modulefiles and other regular files up to 2 MiB and records size, mtime and path for larger executables. For an in-place FFmpeg replacement, the diff lists the old and new SHA-256 when both scans observed the same path under the same installation root. `bundled_hash_comparison` shows how many paths had hashes in both scans. Missing hashes leave the file's change status unknown. The overall comparison covers the recorded paths, symlinks and metadata. An unreachable system produces a collection failure.
+The snapshot diff uses hashes for modulefiles and other regular files up to 2 MiB and records size, mtime and path for larger executables. For an in-place FFmpeg replacement, the diff lists the old and new SHA-256 when both scans observed the same path under the same installation root. `bundled_hash_comparison` shows how many paths had hashes in both scans. Comparing a focused scan with a full scan gives partial coverage even if their observed hashes match. Missing hashes leave the file's change status unknown. The overall comparison covers the recorded paths, symlinks and metadata. An unreachable system produces a collection failure.
 
 ## 6. Add another application
 
