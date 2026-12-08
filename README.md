@@ -4,6 +4,8 @@
 The collector runs on Python 3.6 or newer and uses Bash for module commands.
 Fleet collection uses the gateway's OpenSSH client to stream the collector to each remote host.
 
+To deploy MATLAB and publish a release module, see [Install MATLAB on Linux](#install-matlab-on-linux).
+
 ## Quick start: pull and run on an HPC system
 
 On each system, use your normal approved network access and log in
@@ -469,6 +471,52 @@ notes. Remote hosts never need vendor-site connectivity. If a site-approved
 target differs from vendor latest, keep a separate catalog with the approved
 target and document its provenance, rather than silently altering vendor data.
 
+## Install MATLAB on Linux
+
+Run `scripts/install_matlab.py` on a host that can write to the installation prefix and module directories and reach your network license server. Stage the complete Linux installation media for the release, including `install`, `installer_input.txt` and the product archives. Provide the release's File Installation Key in a private, single-line file and the configured network client license from your license administrator. Pass `--accept-license` once you have accepted the MathWorks terms. [MathWorks silent installation](https://www.mathworks.com/help/install/ug/install-noninteractively-silent-installation.html) · [Network license files](https://www.mathworks.com/help/install/ug/network-license-files.html)
+
+**Example 1. Install R2024a without Simulink and apply an offline update.** These are example site paths. Replace Update 6 with the update your site has approved. Point `--update-package` at the unpacked Linux update package and `--expect-update` at its numeric update level.
+
+```bash
+python3 scripts/install_matlab.py --release R2024a --without-simulink \
+  --media /shared/media/MATLAB/R2024a-linux \
+  --prefix /shared/apps/matlab/R2024a-u6 \
+  --modulefile /shared/deploy/modulefiles/matlab/R2024a-u6 \
+  --module-root /shared/modulefiles \
+  --fik-file /private/licenses/R2024a.fik --license-file /private/licenses/license.dat \
+  --update-package /shared/media/MATLAB/R2024a-update6-linux --expect-update 6 \
+  --accept-license
+```
+
+**Example 2. Install R2026b with Simulink from staged media.**
+
+```bash
+python3 scripts/install_matlab.py --release R2026b --with-simulink \
+  --media /shared/media/MATLAB/R2026b-linux \
+  --prefix /shared/apps/matlab/R2026b-with-simulink \
+  --modulefile /shared/deploy/modulefiles/matlab/R2026b-with-simulink \
+  --module-root /shared/modulefiles \
+  --fik-file /private/licenses/R2026b.fik --license-file /private/licenses/license.dat \
+  --accept-license
+```
+
+Choose the Simulink option separately for each release. Add a licensed toolbox by repeating `--product` with names from the media template, for example `--product Signal_Processing_Toolbox`. When omitting Simulink, select toolboxes that can operate without it.
+
+The script runs the installed MATLAB in batch mode to verify its location, release, requested update level and Simulink selection. It also checks the Simulink library on disk. In the first example, `/shared/modulefiles/matlab/R2024a` links to `/shared/deploy/modulefiles/matlab/R2024a-u6`. Users load `matlab/R2024a`. For a later cumulative update, give the candidate a **new prefix and physical modulefile**, and reuse the same `--release` and `--module-root`. The public link switches only after verification. [MathWorks cumulative updates](https://www.mathworks.com/help/install/ug/update-mathworks-software-with-internet.html)
+
+A rerun with the same installation inputs reuses the completed build and repeats verification. For example, restore license-server access after a failed batch check and rerun the command. If the vendor installer or updater stopped partway through, inspect the reported error and retry with a fresh prefix. An existing regular file at the public release name needs a deliberate site migration before the script can publish there.
+
+Test from a regular user's compute allocation. The installer uses a `022` umask and writes a `0644` modulefile. The install account needs write access. Users need traversal through the parent directories, read access to the modulefile and installed files, and permission to execute MATLAB.
+
+```bash
+module use /shared/modulefiles
+module load matlab/R2024a
+command -v matlab
+matlab -batch "disp(matlabroot); disp(matlabRelease); assert(isempty(ver('simulink')))"
+```
+
+For GitLab CI, use the same command on a runner with the required mounts and license-server access. Pass protected file variables to `--fik-file` and `--license-file`. Keep those files outside the repository and CI artifacts. Run one installation per distinct shared prefix. Systems with independent application filesystems each need their own run.
+
 ## Delivery and maintenance
 
 Use the standalone
@@ -489,9 +537,10 @@ persist full modulefile output, license-server settings, or environment dumps.
 python3 -m unittest discover -s tests -v
 ```
 
-Tests use controlled Lmod/Tcl-like output, temporary modulefiles and executable
-stubs (never launched), symlinks, MATLAB metadata, a local fake SSH transport,
-and timeout/unreachable evidence. Real module implementations, remote
+Inventory tests use controlled Lmod/Tcl-like output, temporary modulefiles,
+symlinks, MATLAB metadata, a local fake SSH transport and timeout/unreachable evidence.
+Installer tests run simulated vendor commands and load the published modulefile with Tcl when available.
+Real MATLAB installations, site module implementations, remote
 authentication, and site module conventions still need a first controlled
 run on the target systems.
 
