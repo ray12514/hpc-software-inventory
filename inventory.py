@@ -2530,6 +2530,11 @@ def md_cell(x):
     return str("—" if x is None or x == "" else x).replace("|", "\\|").replace("\n", " ")
 
 
+def md_text_cell(value):
+    text = html.escape(terminal_text(value), quote=False)
+    return re.sub(r"([\\`*_\[\]()!~])", r"\\\1", text).replace("|", "&#124;")
+
+
 def empty_discovery_note(snap, data):
     status = data.get("discovery_status", "not_collected")
     if status != "ok":
@@ -2771,26 +2776,64 @@ def component_cve_report_lines(snapshots, apps, summary_only=False):
     return summary, brief if summary_only else lines
 
 
-def ffmpeg_version_fields(review):
-    """Show one version result per physical ffmpeg CLI, including when only libraries were observed."""
-    fields = []
-    helpers = {}
-    for scan in review["roots"]:
-        for item in scan["files"]:
+def ffmpeg_version_evidence(item):
+    """Rank measured versions before banner hints and missing versions."""
+    probe = item.get("version_probe") or {}
+    if probe.get("status") == "ok" and isinstance(probe.get("version"), str) and probe["version"]:
+        return 0, probe["version"]
+    hint = item.get("version_hint")
+    if isinstance(hint, str) and hint:
+        return 1, hint
+    return 2, ""
+
+
+def ffmpeg_version_label(item):
+    rank, version = ffmpeg_version_evidence(item)
+    if rank == 0:
+        return "{} (-version)".format(version)
+    if rank == 1:
+        return "{} (embedded banner hint)".format(version)
+    return "Unknown"
+
+
+def ffmpeg_helper_observations(review):
+    """Select the strongest evidence per resolved executable, keeping conflicting versions."""
+    by_target = {}
+    for scan in review.get("roots", []):
+        for item in scan.get("files", []):
             if item.get("component_name") == "ffmpeg" and item.get("path"):
-                helpers.setdefault(item.get("realpath") or item["path"], item)
-    for item in list(helpers.values())[:4]:
+                target = item.get("realpath") or item["path"]
+                by_target.setdefault(target, []).append(item)
+
+    ranked = [[], [], []]
+    for target, aliases in sorted(by_target.items()):
+        versions = {}
+        # Prefer the resolved path when aliases provide the same version evidence.
+        for item in sorted(aliases, key=lambda a: (a["path"] != target, a["path"])):
+            versions.setdefault(ffmpeg_version_evidence(item), item)
+        strongest = min(versions)[0]
+        ranked[strongest].extend(versions[key] for key in sorted(versions) if key[0] == strongest)
+    return [item for group in ranked for item in group]
+
+
+def ffmpeg_version_fields(review, helper_limit=4):
+    """Describe the observed helpers. Pass None for complete Markdown detail."""
+    fields = []
+    helpers = ffmpeg_helper_observations(review)
+    shown = helpers[:helper_limit]
+    for item in shown:
         probe = item.get("version_probe") or {}
         release = item.get("release_review")
-        if probe.get("status") == "ok" and release:
-            fields.append(("FFmpeg CLI version", "{} (-version)".format(probe["version"])))
-        elif item.get("version_hint"):
-            fields.append(("FFmpeg CLI version", "{} (embedded banner hint)".format(item["version_hint"])))
-        else:
-            fields.append(("FFmpeg CLI version", "Unknown"))
+        fields.append(("FFmpeg CLI version", ffmpeg_version_label(item)))
         fields.append(("FFmpeg executable", item["path"]))
         if release:
             fields.append(("Release review", release["summary"]))
+            fixes = release.get("later_fixes") or []
+            fix_releases = release.get("fix_releases") or []
+            if helper_limit is None and fixes and (len(fix_releases) > 1 or len(fixes) > 3):
+                if fix_releases:
+                    fields.append(("Upstream releases listing fixes", ", ".join(fix_releases)))
+                fields.append(("Upstream CVEs", ", ".join(fixes)))
             if release.get("reviewed") and release["reviewed"] not in release["summary"]:
                 fields.append(("Catalog reviewed", release["reviewed"]))
             if release.get("source"):
@@ -2799,13 +2842,49 @@ def ffmpeg_version_fields(review):
             fields.append(("Version check", probe["status"].replace("_", " ")))
         else:
             fields.append(("Version check", "Recollect to read this executable's -version output."))
-    if len(helpers) > 4:
-        fields.append(("More executables", "{} additional paths in assessment.json".format(len(helpers) - 4)))
+    if len(helpers) > len(shown):
+        fields.append(("More executables", "{} additional observations in assessment.json".format(len(helpers) - len(shown))))
     if not helpers:
         fields.append(("FFmpeg CLI version", "Unknown. No bundled ffmpeg executable was recorded."))
     if review.get("checksum_policy") == "not_configured":
         fields.append(("Checksum policy", "No site checksum policy configured."))
     return fields
+
+
+def tecplot_ffmpeg_overview(records):
+    if not records:
+        return []
+    lines = ["", "## Tecplot FFmpeg observations", "",
+             "Versions apply to the bundled executable. A branch match leaves build-specific CVE exposure unverified. "
+             "See [Bundled FFmpeg evidence](#bundled-ffmpeg-evidence) for release sources and CVEs.", "",
+             "| System | Tecplot module | FFmpeg CLI version | Executable | Reviewed branch release | Release review |",
+             "|---|---|---|---|---|---|"]
+    decisions = {"later_security_fixes": "Later upstream security fixes listed. Check vendor backports.",
+                 "behind_branch": "Upstream maintenance update available.",
+                 "matches_branch": "Matches reviewed branch release.",
+                 "newer_than_catalog": "Newer than the reviewed branch release. Refresh the catalog."}
+    for row in records:
+        review = row["ffmpeg_review"]
+        helpers = ffmpeg_helper_observations(review)
+        if not helpers:
+            reason = ("No bundled FFmpeg executable recorded." if review["roots"]
+                      else "No installation root was scanned.")
+            values = (row["system"], row["module"], "Unknown", "—", "—", reason)
+            lines.append("| " + " | ".join(map(md_text_cell, values)) + " |")
+        for item in helpers:
+            release = item.get("release_review") or {}
+            probe = item.get("version_probe") or {}
+            baseline = release.get("latest")
+            if baseline and release.get("reviewed"):
+                baseline += " as of " + release["reviewed"]
+            assessment = decisions.get(release.get("status"), release.get("summary"))
+            if not assessment:
+                assessment = ("Version check: " + probe["status"].replace("_", " ") if probe.get("status")
+                              else "No executable version check recorded.")
+            values = (row["system"], row["module"], ffmpeg_version_label(item), item["path"],
+                      baseline or "—", assessment)
+            lines.append("| " + " | ".join(map(md_text_cell, values)) + " |")
+    return lines
 
 
 def ffmpeg_report_lines(records):
@@ -2826,7 +2905,7 @@ def ffmpeg_report_lines(records):
         if row.get("observed_release"):
             lines.append("Application release " + markdown_literal(row["observed_release"]) + " (" +
                          markdown_literal(row.get("release_evidence", "unknown")) + ").")
-        for label, value in ffmpeg_version_fields(review):
+        for label, value in ffmpeg_version_fields(review, helper_limit=None):
             lines.append("- **" + label + "** " + markdown_literal(value))
         if review.get("checksum_policy") == "configured":
             lines.append("- **Checksum policy source** " + markdown_literal(review["source"]))
@@ -3293,8 +3372,10 @@ def report(snapshots, apps, catalog, dest, show_terminal=False, width=None, colo
             writer.writerow(dict(row, security_findings=json.dumps(row.get("security_findings", []), ensure_ascii=False),
                                  ffmpeg_review=json.dumps(row["ffmpeg_review"], ensure_ascii=False) if "ffmpeg_review" in row else ""))
     lines = ["# Application module inventory", "", "Vendor release baseline reviewed: " + catalog.get("reviewed", "unknown"), "",
-             "Release and maintenance comparisons use the reviewed vendor baselines. Security findings use the advisory rules in the catalog. Module labels and installation-path hints are provisional.", "",
-             "## Security actions", ""]
+             "Release and maintenance comparisons use the reviewed vendor baselines. Security findings use the advisory rules in the catalog. Module labels and installation-path hints are provisional."]
+    tecplot_records = [r for r in records if r.get("ffmpeg_review") and apps[r["application"]].get("version_scheme") == "tecplot"]
+    lines.extend(tecplot_ffmpeg_overview(tecplot_records))
+    lines.extend(["", "## Security actions", ""])
     for note in library_scope_notes(snapshots):
         lines.extend([note, ""])
     package_summary, package_lines = component_cve_report_lines(snapshots, apps)
@@ -3306,9 +3387,7 @@ def report(snapshots, apps, catalog, dest, show_terminal=False, width=None, colo
         for r, finding in actions:
             values = (r["system"], r.get("module"), finding["status"], finding["id"], finding["action"],
                       finding.get("install_root"), finding.get("source"))
-            cells = [re.sub(r"([\\`*_\[\]()!~])", r"\\\1", html.escape(terminal_text(value), quote=False))
-                     .replace("|", "&#124;") for value in values]
-            lines.append("| " + " | ".join(cells) + " |")
+            lines.append("| " + " | ".join(map(md_text_cell, values)) + " |")
         for r, finding in actions:
             fields = security_path_fields(finding)
             if fields:
@@ -3335,10 +3414,18 @@ def report(snapshots, apps, catalog, dest, show_terminal=False, width=None, colo
             if fields:
                 lines.extend(["", "### " + markdown_literal(system), ""])
                 lines.extend("- **" + label + "** " + markdown_literal(value) for label, value in fields)
-    lines += ["", "## Module detail", "", "| System | Application | Module | Observed release | Release comparison | Release evidence | Installed update | Reviewed update | Maintenance comparison | Update evidence | Security assessment | Install path |",
-              "|---|---|---|---|---|---|---:|---:|---|---|---|---|"]
+    lines += ["", "## Module detail", "", "| System | Application | Module | Observed release | Release comparison | Release evidence | Installed update | Reviewed update | Maintenance comparison | Update evidence | Security assessment | Install path |"
+              + (" FFmpeg CLI version |" if tecplot_records else ""),
+              "|---|---|---|---|---|---|---:|---:|---|---|---|---|" + ("---|" if tecplot_records else "")]
     for r in records:
-        lines.append("| " + " | ".join(md_cell(r.get(f)) for f in ("system", "application", "module", "observed_release", "status", "release_evidence", "installed_update", "latest_update_for_release", "maintenance_status", "update_evidence", "security_status", "install_realpaths")) + " |")
+        cells = [md_cell(r.get(f)) for f in ("system", "application", "module", "observed_release", "status", "release_evidence", "installed_update", "latest_update_for_release", "maintenance_status", "update_evidence", "security_status", "install_realpaths")]
+        if tecplot_records:
+            version = "—"
+            if r.get("ffmpeg_review") and apps[r["application"]].get("version_scheme") == "tecplot":
+                helpers = ffmpeg_helper_observations(r["ffmpeg_review"])
+                version = ", ".join(dict.fromkeys(ffmpeg_version_label(item) for item in helpers)) or "Unknown"
+            cells.append(md_text_cell(version))
+        lines.append("| " + " | ".join(cells) + " |")
     lines += ["", "See report.txt for terminal review, report.html for a browser-friendly review, inventory.csv for all paths, assessment.json for machine-readable comparisons, and snapshot.json for raw evidence. Missing visible modules do not prove software is absent."]
     (dest / "report.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
     (dest / "report.html").write_text(html_report(records, summary, apps, catalog, snapshots), encoding="utf-8")

@@ -29,7 +29,7 @@ With your existing `systems.json`, run the whole fleet from the gateway:
 python3 inventory.py fleet --systems systems.json --out reports/fleet
 ```
 
-Read the findings on screen or open **Security actions** in `reports/fleet/report.md` for the manager report. The same run writes plain text, HTML, CSV and JSON to that directory. To select just Radar, add `--system radar` if `radar` is its configured ID. Section 2 explains how to configure a new fleet.
+Open `reports/fleet/report.md` for the manager report. **Tecplot FFmpeg observations** lists the bundled executable version and branch comparison by system and module, including installations with no security action. **Security actions** lists findings that need attention. The same run writes plain text, HTML, CSV and JSON to that directory. To select just Radar, add `--system radar` if `radar` is its configured ID. Section 2 explains how to configure a new fleet.
 
 For a standalone local inspection, confirm that Python 3.6 or newer is available and that your usual site
 module environment is initialized. Replace `cluster-a` with the system ID
@@ -243,7 +243,7 @@ Each output directory contains:
 | --- | --- |
 | `report.txt` | Primary terminal-first report; plain text, including symbolic-link targets and application/module paths |
 | `report.html` | Standalone, browser-friendly report with summary cards, cross-system review, release/update comparisons and expandable paths; no external assets |
-| `report.md` | Manager-readable security actions, maintenance and release comparisons, and evidence by system and module |
+| `report.md` | Tecplot FFmpeg observations, security actions, maintenance and release comparisons, and evidence by system and module |
 | `bundled-libraries.csv` | Observed library paths and FFmpeg checksums, with `scan_scope` identifying a focused or full scan. Full scans also include ELF consumers |
 | `inventory.csv` | One row per advertised module; paths, alias targets, product version/update metadata and status, filterable in a spreadsheet |
 | `assessment.json` | Computed system review and rows with release, update, build, and security findings including source, action and confirmed root when available |
@@ -333,6 +333,12 @@ when collecting or running `report` on saved snapshots. MathWorks Bug Reports
 can be filtered by product, release and the **Security Issue** type. [MathWorks Bug Reports FAQ](https://www.mathworks.com/support/bug_reports/faq.html)
 
 ### Bundled FFmpeg checks
+
+To regenerate the Markdown from a fleet run that already recorded FFmpeg observations, run the following command on the reporting system. It reads the saved snapshot locally and writes `reports/fleet-review/report.md`.
+
+```sh
+python3 inventory.py report --out reports/fleet-review reports/fleet/snapshot.json
+```
 
 On Linux, the usual fleet command runs the bundled FFmpeg executable with `-version` when it finds an eligible native helper in a verified Tecplot installation. The report shows the executable path, its reported version, and a comparison with the reviewed upstream release on the same branch. The command uses the observed binary and the module's recorded library search directories. The probe has a short timeout, takes no media input and does not launch Tecplot. Where the installation provides only shared libraries or the helper cannot run, the report shows the version as unknown. An embedded version string is labeled as a hint.
 
