@@ -162,6 +162,13 @@
       "notes": "Release family plus published maintenance release history. Labels and paths are provisional and may omit maintenance build.",
       "maintenance_source": "https://tecplot.com/products/tecplot-360/tecplot-360-ex-features-time/",
       "downloads_source": "https://tecplot.com/downloads/",
+      "ffmpeg_vendor_update": {
+        "previous": "4.3.1",
+        "replacement": "8.1.1",
+        "product_release": "Tecplot 360 2026 R1",
+        "upstream_example_cve": "CVE-2020-35964",
+        "source": "https://tecplot.azureedge.net/products/360/2026r1/360-release-notes.html"
+      },
       "ffmpeg_policy": {
         "source": "https://tecplot.azureedge.net/products/360/current/360-release-notes.html",
         "affected_sha256": [],
