@@ -89,7 +89,10 @@ class MatlabInstallTest(unittest.TestCase):
         command = [sys.executable, str(INSTALLER), "--media", str(self.media), "--release", "R2024a",
                    "--prefix", str(self.prefix(build)), "--module-root", str(self.public),
                    "--modulefile", str(self.modulefile(build)), "--fik-file", str(self.fik),
-                   "--license-file", str(self.license), "--accept-license", mode] + list(extra)
+                   "--license-file", str(self.license), "--accept-license"]
+        if mode:
+            command.append(mode)
+        command.extend(extra)
         result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                 universal_newlines=True, timeout=20, env=env)
         self.assertNotIn(self.fik.read_text().strip(), result.stdout)
@@ -132,7 +135,7 @@ class MatlabInstallTest(unittest.TestCase):
     def test_switch_preserves_old_module_and_verifies_simulink(self):
         self.invoke("R2024a-u5")
         first_module = self.link.read_bytes()
-        self.invoke("R2024a-u6", "--with-simulink")
+        self.invoke("R2024a-u6", mode=None)
         self.assertEqual(self.link.resolve(), self.modulefile("R2024a-u6"))
         self.assertEqual(self.modulefile("R2024a-u5").read_bytes(), first_module)
         self.assertTrue((self.prefix("R2024a-u6") / SIMULINK_LIBRARY).is_file())

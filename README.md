@@ -473,7 +473,10 @@ target and document its provenance, rather than silently altering vendor data.
 
 ## Install MATLAB on Linux
 
-Run `scripts/install_matlab.py` on a host that can write to the installation prefix and module directories. The host that runs the smoke test needs access to your network license server. Stage the complete Linux installation media for the release, including `install`, `installer_input.txt` and the product archives. Provide the release's File Installation Key in a private, single-line file and the configured network client license from your license administrator. Pass `--accept-license` once you have accepted the MathWorks terms. [MathWorks silent installation](https://www.mathworks.com/help/install/ug/install-noninteractively-silent-installation.html) · [Network license files](https://www.mathworks.com/help/install/ug/network-license-files.html)
+Run `scripts/install_matlab.py` on a host that can write to the installation prefix and module directories. Stage the complete Linux installation media for the release, including `install`, `installer_input.txt` and the product archives. Pass `--accept-license` once you have accepted the MathWorks terms. [MathWorks silent installation](https://www.mathworks.com/help/install/ug/install-noninteractively-silent-installation.html)
+
+- `--fik-file` takes a private plain-text file containing only the File Installation Key for the release and network entitlement. Get the key from MathWorks License Center under **Install and Activate** or from your license administrator. For some older releases the administrator retrieves it under **Advanced Options**. Save the key as one line, for example in `R2024a.fik`, with file permissions `0600`. [Get the File Installation Key](https://www.mathworks.com/help/install/ug/get-license-file-and-file-installation-key.html) · [Keys for previous releases](https://www.mathworks.com/matlabcentral/answers/102845-where-can-i-find-my-license-file-and-file-installation-key)
+- `--license-file` takes the configured network license file, commonly `license.dat`, from your license administrator. The running MATLAB process checks out a license from the network server. The host that runs the smoke test needs to be able to reach it. For an online GUI installation, sign in with your MathWorks account and select the linked network license, then provide the network license file when prompted. [MathWorks network client installation](https://www.mathworks.com/help/install/ug/install-products-on-client-machines.html)
 
 **Example 1. Install R2024a without Simulink and apply an offline update.** These are example site paths. Replace Update 6 with the update your site has approved. Point `--update-package` at the unpacked Linux update package and `--expect-update` at its numeric update level.
 
@@ -488,10 +491,10 @@ python3 scripts/install_matlab.py --release R2024a --without-simulink \
   --accept-license
 ```
 
-**Example 2. Install R2026b with Simulink from staged media.**
+**Example 2. Install R2026b with Simulink from staged media using the default.**
 
 ```bash
-python3 scripts/install_matlab.py --release R2026b --with-simulink \
+python3 scripts/install_matlab.py --release R2026b \
   --media /shared/media/MATLAB/R2026b-linux \
   --prefix /shared/apps/matlab/R2026b-with-simulink \
   --modulefile /shared/deploy/modulefiles/matlab/R2026b-with-simulink \
@@ -500,7 +503,7 @@ python3 scripts/install_matlab.py --release R2026b --with-simulink \
   --accept-license
 ```
 
-Choose the Simulink option separately for each release. Add a licensed toolbox by repeating `--product` with names from the media template, for example `--product Signal_Processing_Toolbox`. When omitting Simulink, select toolboxes that can operate without it.
+The default product selection is MATLAB and Simulink. Existing commands can also pass `--with-simulink` explicitly. Pass `--without-simulink` for the older releases you're rebuilding as MATLAB-only. Add a licensed toolbox by repeating `--product` with names from the media template, for example `--product Signal_Processing_Toolbox`. When omitting Simulink, select toolboxes that can operate without it.
 
 The script runs the installed MATLAB in batch mode to verify its location, release, requested update level and Simulink selection. It also checks the Simulink library on disk. In the first example, `/shared/modulefiles/matlab/R2024a` links to `/shared/deploy/modulefiles/matlab/R2024a-u6`. Users load `matlab/R2024a`. For a later cumulative update, give the candidate a **new prefix and physical modulefile**, and reuse the same `--release` and `--module-root`. The public link switches only after verification. [MathWorks cumulative updates](https://www.mathworks.com/help/install/ug/update-mathworks-software-with-internet.html)
 

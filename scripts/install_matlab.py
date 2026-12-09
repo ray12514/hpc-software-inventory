@@ -178,9 +178,10 @@ def verify_install(args, modulefile):
 def arguments():
     parser = argparse.ArgumentParser(description="Install licensed MATLAB on Linux and publish a verified Tcl module.")
     parser.add_argument("--release", required=True, help="MATLAB release, e.g. R2024a")
-    profile = parser.add_mutually_exclusive_group(required=True)
-    profile.add_argument("--with-simulink", dest="with_simulink", action="store_true", help="install and verify Simulink")
+    profile = parser.add_mutually_exclusive_group()
+    profile.add_argument("--with-simulink", dest="with_simulink", action="store_true", help="install and verify Simulink (default)")
     profile.add_argument("--without-simulink", dest="with_simulink", action="store_false", help="install and verify MATLAB without Simulink")
+    parser.set_defaults(with_simulink=True)
     for flag, description in (("--media", "complete extracted or mounted Linux installation media"),
                               ("--prefix", "fresh physical installation directory"),
                               ("--modulefile", "physical file for this build's Tcl module"),
