@@ -2,14 +2,15 @@
 """Install a shared Linux MATLAB release and publish its Tcl modulefile."""
 
 import argparse
-import fcntl
-import json
 import os
 from pathlib import Path
 import re
 import subprocess
 import sys
 import tempfile
+
+from install_common import (absolute_path, check_module_paths, installed_build, publish_module,
+                            run_slurm_smoke, tcl_string, validate_module_target, validate_slurm_script)
 
 
 SIMULINK_LIBRARY = Path("toolbox/simulink/blocks/library/simulink.slx")
@@ -116,7 +117,7 @@ def install_products(args, products):
             run_vendor(command, updater.parent, private / "update.log", "Applying offline MATLAB update", secret=key)
 
 
-def verify_install(args):
+def verify_install(args, modulefile):
     prefix = args.prefix.resolve(strict=True)
     matlab = prefix / "bin/matlab"
     require_executable(matlab)
@@ -159,6 +160,12 @@ def verify_install(args):
                              "if isempty(description), installedUpdate=0; else, installedUpdate=sscanf(description,'Update %d'); end"])
         commands.append("assert(installedUpdate==str2double(getenv('HPC_MATLAB_EXPECT_UPDATE')),'Unexpected MATLAB update')")
     commands.append("disp('HPC_MATLAB_VERIFY_OK')")
+    if args.slurm_smoke:
+        if args.with_simulink:
+            commands.insert(-1, "assert(license('checkout','Simulink'),'Simulink license checkout failed')")
+        env["HPC_SMOKE_MATLAB_BATCH"] = "; ".join(commands)
+        run_slurm_smoke(args, "matlab", modulefile, matlab, env)
+        return
     with tempfile.TemporaryDirectory(prefix="matlab-verify-") as private_dir:
         private = Path(private_dir)
         log = private / "verify.log"
@@ -166,12 +173,6 @@ def verify_install(args):
         with log.open("rb") as out:
             if not any(line.strip() == b"HPC_MATLAB_VERIFY_OK" for line in out):
                 raise RuntimeError("MATLAB exited without confirming the requested installation.")
-
-
-def absolute_path(value):
-    if not value or not value.isprintable():
-        raise argparse.ArgumentTypeError("supply a path without control characters")
-    return Path(os.path.abspath(os.path.expanduser(value)))
 
 
 def arguments():
@@ -191,6 +192,7 @@ def arguments():
     parser.add_argument("--product", action="append", default=[], help="additional licensed product identifier from the media template (repeatable)")
     parser.add_argument("--update-package", type=absolute_path, help="unpacked offline Linux update for this release")
     parser.add_argument("--expect-update", type=int, help="verify the exact installed update number before publishing")
+    parser.add_argument("--slurm-smoke", type=absolute_path, help="site sbatch script that runs the candidate smoke check")
     args = parser.parse_args()
     if not re.fullmatch(r"R20[0-9]{2}[ab]", args.release) or args.release < "R2019a":
         parser.error("--release must be R2019a or later for MATLAB batch verification")
@@ -199,94 +201,34 @@ def arguments():
     return args
 
 
-def tcl_string(value):
-    return '"' + re.sub(r'([\\$"\[\]])', lambda m: "\\" + m.group(1), str(value)) + '"'
-
-
 def module_text(args):
     description = "MATLAB " + args.release
     if args.expect_update is not None:
         description += " Update " + str(args.expect_update)
     description += " with Simulink" if args.with_simulink else " without Simulink"
-    return ("#%Module1.0\nmodule-whatis {}\nconflict matlab\nprepend-path PATH {}\n"
+    text = ("#%Module1.0\nmodule-whatis {}\nconflict matlab\nprepend-path PATH {}\n"
             .format(tcl_string(description), tcl_string(args.prefix / "bin")))
+    if not args.with_simulink:
+        notice = "MATLAB {} was installed without Simulink.".format(args.release)
+        if args.release < "R2026b":
+            notice += " For Simulink, use an approved R2026b or later module that includes it (CVE-2026-105043)."
+        text += "if {{[module-info mode load]}} {{\n    puts stderr {}\n}}\n".format(tcl_string(notice))
+    return text
 
-
-def check_module_paths(modulefile, text, public):
-    if modulefile.parent.resolve() / modulefile.name == public.parent.resolve() / public.name:
-        raise ValueError("Use different paths for the physical modulefile and public release symlink.")
-    if os.path.lexists(modulefile):
-        if modulefile.is_symlink() or not modulefile.is_file() or modulefile.read_bytes() != text.encode("utf-8"):
-            raise ValueError("Existing physical modulefile differs. Choose a new --modulefile: " + str(modulefile))
-    if os.path.lexists(public) and not public.is_symlink():
-        raise ValueError("The public module name already exists as a regular file or directory: " + str(public))
-
-
-def publish_module(modulefile, text, public):
-    modulefile.parent.mkdir(parents=True, exist_ok=True)
-    public.parent.mkdir(parents=True, exist_ok=True)
-    check_module_paths(modulefile, text, public)
-    if not modulefile.exists():
-        # Link the finished file into place without overwriting another installer's build.
-        with tempfile.NamedTemporaryFile(dir=str(modulefile.parent), prefix=".matlab-module-") as temp:
-            temp.write(text.encode("utf-8"))
-            temp.flush()
-            os.fchmod(temp.fileno(), 0o644)
-            try:
-                os.link(temp.name, modulefile)
-            except FileExistsError:
-                check_module_paths(modulefile, text, public)
-    try:
-        public.symlink_to(modulefile)
-    except FileExistsError:
-        check_module_paths(modulefile, text, public)
-        if os.readlink(str(public)) == str(modulefile):
-            return
-        # Rename within the public tree so module readers always see a complete link.
-        with tempfile.TemporaryDirectory(dir=str(public.parent), prefix=".matlab-publish-") as temp:
-            link = Path(temp) / "release"
-            link.symlink_to(modulefile)
-            os.replace(str(link), str(public))
 
 
 def deploy(args):
+    validate_module_target(args)
+    validate_slurm_script(args.slurm_smoke)
     products = validate_media(args)
     public = args.module_root / "matlab" / args.release
     text = module_text(args)
     check_module_paths(args.modulefile, text, public)
-    if args.prefix.is_symlink():
-        raise ValueError("--prefix must name a physical installation directory: " + str(args.prefix))
-    args.prefix.mkdir(parents=True, exist_ok=True)
-    lock = args.prefix / ".hpc-inventory-matlab.lock"
-    receipt = args.prefix / ".hpc-inventory-matlab-install.json"
-    if not receipt.exists() and not lock.exists() and any(args.prefix.iterdir()):
-        raise ValueError("Choose a fresh --prefix. The directory already contains files: " + str(args.prefix))
-    # NFS clients need a writable file descriptor for an exclusive advisory lock.
-    descriptor = os.open(str(lock), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o644)
-    try:
-        try:
-            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise RuntimeError("Another installer is using this prefix: " + str(args.prefix))
-        configuration = {"release": args.release, "products": sorted(products), "media": str(args.media),
-                         "update_package": str(args.update_package) if args.update_package else None}
-        if receipt.is_file() and not receipt.is_symlink():
-            if json.loads(receipt.read_text(encoding="utf-8")) != configuration:
-                raise ValueError("This prefix contains a different build. Supply a fresh --prefix.")
-            print("Reusing the installed build and verifying it again.", flush=True)
-        else:
-            if any(entry != lock for entry in args.prefix.iterdir()):
-                raise ValueError("The prefix contains an unmanaged or incomplete installation. "
-                                 "Inspect it and use a fresh --prefix for a new install: " + str(args.prefix))
-            install_products(args, products)
-            # Verification and publication are retriable if licensing or module storage was unavailable.
-            with tempfile.NamedTemporaryFile(dir=str(args.prefix), prefix=".matlab-receipt-", delete=False) as temp:
-                temp.write(json.dumps(configuration, sort_keys=True).encode("utf-8"))
-            os.replace(temp.name, str(receipt))
-        verify_install(args)
+    configuration = {"release": args.release, "products": sorted(products), "media": str(args.media),
+                     "update_package": str(args.update_package) if args.update_package else None}
+    with installed_build(args.prefix, "matlab", configuration, lambda: install_products(args, products)):
+        verify_install(args, text)
         publish_module(args.modulefile, text, public)
-    finally:
-        os.close(descriptor)
     print("Published {} -> {}".format(public, args.modulefile))
     print("Users can load matlab/{} from {}.".format(args.release, args.module_root))
 

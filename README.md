@@ -4,7 +4,7 @@
 The collector runs on Python 3.6 or newer and uses Bash for module commands.
 Fleet collection uses the gateway's OpenSSH client to stream the collector to each remote host.
 
-To deploy MATLAB and publish a release module, see [Install MATLAB on Linux](#install-matlab-on-linux).
+To deploy licensed software and publish release modules, see [Install MATLAB on Linux](#install-matlab-on-linux) and [Install Tecplot 360 on Linux](#install-tecplot-360-on-linux).
 
 ## Quick start: pull and run on an HPC system
 
@@ -473,7 +473,7 @@ target and document its provenance, rather than silently altering vendor data.
 
 ## Install MATLAB on Linux
 
-Run `scripts/install_matlab.py` on a host that can write to the installation prefix and module directories and reach your network license server. Stage the complete Linux installation media for the release, including `install`, `installer_input.txt` and the product archives. Provide the release's File Installation Key in a private, single-line file and the configured network client license from your license administrator. Pass `--accept-license` once you have accepted the MathWorks terms. [MathWorks silent installation](https://www.mathworks.com/help/install/ug/install-noninteractively-silent-installation.html) · [Network license files](https://www.mathworks.com/help/install/ug/network-license-files.html)
+Run `scripts/install_matlab.py` on a host that can write to the installation prefix and module directories. The host that runs the smoke test needs access to your network license server. Stage the complete Linux installation media for the release, including `install`, `installer_input.txt` and the product archives. Provide the release's File Installation Key in a private, single-line file and the configured network client license from your license administrator. Pass `--accept-license` once you have accepted the MathWorks terms. [MathWorks silent installation](https://www.mathworks.com/help/install/ug/install-noninteractively-silent-installation.html) · [Network license files](https://www.mathworks.com/help/install/ug/network-license-files.html)
 
 **Example 1. Install R2024a without Simulink and apply an offline update.** These are example site paths. Replace Update 6 with the update your site has approved. Point `--update-package` at the unpacked Linux update package and `--expect-update` at its numeric update level.
 
@@ -515,7 +515,47 @@ command -v matlab
 matlab -batch "disp(matlabroot); disp(matlabRelease); assert(isempty(ver('simulink')))"
 ```
 
-For GitLab CI, use the same command on a runner with the required mounts and license-server access. Pass protected file variables to `--fik-file` and `--license-file`. Keep those files outside the repository and CI artifacts. Run one installation per distinct shared prefix. Systems with independent application filesystems each need their own run.
+## Install Tecplot 360 on Linux
+
+Stage the Linux `.sh` from My Tecplot. The vendor's silent installer takes a fresh, space-free install parent and creates the product directory beneath it. On a network license, the RLM server holds the license key. Supply `--license-server port@hostname` to set `teclmd_LICENSE` in the module, or leave that option off to use the existing site or job environment. [Tecplot silent installation](https://kb.tecplot.com/2011/11/01/is-there-a-way-to-do-a-silent-install-of-tecplot-products/) · [Tecplot network licensing](https://kb.tecplot.com/2022/10/11/auto-connect-to-licenseserver/)
+
+```bash
+python3 scripts/install_tecplot.py --release 2026R1 \
+  --installer /shared/media/Tecplot/tecplot360_2026r1_linux64.sh \
+  --prefix /shared/apps/tecplot/2026R1-build117211 \
+  --modulefile /shared/deploy/modulefiles/tecplot/2026R1-build117211 \
+  --module-root /shared/modulefiles \
+  --license-server 27100@license.example.org \
+  --slurm-smoke /path/to/site-smoke.sbatch --accept-license
+```
+
+The smoke test checks `tec360 -v` against the requested release and saves a layout using licensed batch mode. Use the existing [FFmpeg checks](#bundled-ffmpeg-checks) to review the exact bundled version and any site replacement. A movie-export check in your site job can also exercise the encoder Tecplot actually uses. [Tecplot batch processing](https://tecplot.azureedge.net/products/360/current/help/users_manual/batch.html)
+
+### Stable module names and updates
+
+| Option | Purpose |
+| --- | --- |
+| `--prefix` | Physical installation for this build |
+| `--modulefile` | The Tcl file for this build, outside all public module trees |
+| `--module-root` | The shared directory already on users' `MODULEPATH`. The installer creates or switches `matlab/R2024a` or `tecplot/2026R1` beneath it |
+
+For a maintenance update, change the physical prefix and modulefile to identify the new build. Keep the same release and module root. Once verification passes, the installer atomically switches the public release symlink. The previous modulefile and install stay on disk. Older names already published independently, such as `matlab/R2024a-update5`, still need to be moved out of the active tree once dependent jobs or Open OnDemand configurations use the stable name. Check `module -t avail matlab tecplot` from a fresh user session.
+
+A `.generic` file is a common site convention for sharing Tcl logic across releases. Some sites point each version symlink at that code and have it look up the requested version. These installers generate a self-contained Tcl file per build. Use `readlink` and `module show` to check where an existing release points before migrating it. MATLAB-only builds print a notice on module load. For older releases it directs Simulink users to an approved R2026b or later module. To add the notice to a build created by the earlier installer, rerun with the same install inputs and a new `--modulefile` path. [Environment Modules shared modulefiles](https://modules.readthedocs.io/en/latest/cookbook/tips-for-code-reuse.html) · [Simulink advisory](https://nvd.nist.gov/vuln/detail/cve-2026-105043)
+
+### Slurm smoke tests and GitLab
+
+Add `--slurm-smoke /path/to/site-smoke.sbatch` to either installer to run the runtime checks on a compute node. Copy [the sample Slurm job](scripts/smoke_app.sbatch) or add the line below to your existing Bash job after its usual module initialization and license setup. Start with the application module unloaded. Keep your existing Slurm account and partition directives.
+
+```bash
+set -euo pipefail
+source "${HPC_SMOKE_CHECK:?Run through the installer with --slurm-smoke}"
+# Any additional site checks go here. Let a failed check fail the job.
+```
+
+The test loads the final release name from a temporary module tree and checks that it resolves to the candidate executable. MATLAB runs its batch verification and, for a Simulink build, checks out a Simulink seat. Tecplot performs its licensed layout test. The installer waits for a successful job and a smoke-test result before switching the public link. The submission and compute nodes need the same view of the install and module storage. Omit `--slurm-smoke` to run the runtime check on the installer host. [Slurm sbatch](https://slurm.schedmd.com/sbatch.html)
+
+In GitLab, use a manual deployment job on a site runner with the shared mounts and permission to submit to Slurm. Serialize deployments targeting the same module tree with a GitLab `resource_group`. Pass protected file variables to MATLAB's `--fik-file` and `--license-file` options. Run once per shared installation. Point Open OnDemand at the public module name used by the job. [GitLab resource groups](https://docs.gitlab.com/ci/resource_groups/)
 
 ## Delivery and maintenance
 
@@ -540,7 +580,7 @@ python3 -m unittest discover -s tests -v
 Inventory tests use controlled Lmod/Tcl-like output, temporary modulefiles,
 symlinks, MATLAB metadata, a local fake SSH transport and timeout/unreachable evidence.
 Installer tests run simulated vendor commands and load the published modulefile with Tcl when available.
-Real MATLAB installations, site module implementations, remote
+Real vendor installations, Slurm and license servers, remote
 authentication, and site module conventions still need a first controlled
 run on the target systems.
 

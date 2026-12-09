@@ -85,13 +85,13 @@ class MatlabInstallTest(unittest.TestCase):
     def modulefile(self, build):
         return self.base / "deployment modules" / build
 
-    def invoke(self, build, mode="--without-simulink", extra=(), success=True):
+    def invoke(self, build, mode="--without-simulink", extra=(), success=True, env=None):
         command = [sys.executable, str(INSTALLER), "--media", str(self.media), "--release", "R2024a",
                    "--prefix", str(self.prefix(build)), "--module-root", str(self.public),
                    "--modulefile", str(self.modulefile(build)), "--fik-file", str(self.fik),
                    "--license-file", str(self.license), "--accept-license", mode] + list(extra)
         result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                universal_newlines=True, timeout=20)
+                                universal_newlines=True, timeout=20, env=env)
         self.assertNotIn(self.fik.read_text().strip(), result.stdout)
         self.assertEqual(result.returncode == 0, success, result.stdout)
 
@@ -144,10 +144,13 @@ class MatlabInstallTest(unittest.TestCase):
         self.invoke(build)
         reader = self.base / "read-module.tcl"
         reader.write_text('proc module-whatis {args} {}\nproc conflict {args} {}\nproc setenv {args} {}\n'
+                          'proc module-info {args} {return 1}\n'
                           'proc prepend-path {name value} {if {$name eq "PATH"} {puts $value}}\n'
                           'source [lindex $argv 0]\n')
-        output = subprocess.check_output(["tclsh", str(reader), str(self.link)], universal_newlines=True)
-        self.assertEqual(output.strip(), str(self.prefix(build) / "bin"))
+        result = subprocess.run(["tclsh", str(reader), str(self.link)], stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, universal_newlines=True, check=True)
+        self.assertEqual(result.stdout.strip(), str(self.prefix(build) / "bin"))
+        self.assertIn("installed without Simulink", result.stderr)
 
     def test_verification_and_update_failures_leave_existing_release_in_place(self):
         self.invoke("working")
@@ -193,3 +196,29 @@ class MatlabInstallTest(unittest.TestCase):
         self.invoke("missing product", "--with-simulink", success=False)
         self.assertEqual(self.link.resolve(), self.modulefile("candidate"))
         self.assertFalse(self.modulefile("missing product").exists())
+
+    def test_slurm_verifies_simulink_on_compute_before_publication(self):
+        sbatch = self.base / "sbatch"
+        sbatch.write_text('#!/bin/sh\nset -eu\ntest "$1" = --wait\n'
+                          'test "$2" = --export=ALL\nexec bash "$3"\n')
+        sbatch.chmod(0o755)
+        job = self.base / "site.sbatch"
+        job.write_text('''#!/bin/bash
+set -eu
+module() {
+    case "$1" in
+        use) test "$2" = "$HPC_SMOKE_MODULE_ROOT" ;;
+        load)
+            test "$2" = matlab/R2024a
+            test -f "$HPC_SMOKE_MODULE_ROOT/$2"
+            export PATH="$(dirname "$HPC_SMOKE_EXE"):$PATH"
+            ;;
+    esac
+}
+source "$HPC_SMOKE_CHECK"
+''')
+        self.invoke("slurm", "--with-simulink", extra=("--slurm-smoke", str(job)),
+                    env=dict(os.environ, PATH=str(self.base) + os.pathsep + os.environ["PATH"]))
+        verify, = self.events("matlab")
+        self.assertIn("license('checkout','Simulink')", verify["expression"])
+        self.assertEqual(self.link.resolve(), self.modulefile("slurm"))
