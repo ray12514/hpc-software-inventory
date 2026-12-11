@@ -102,3 +102,15 @@ source "$HPC_SMOKE_CHECK"
         self.assertFalse(self.public.is_symlink())
         self.build("visible", ("--modulefile", str(self.module_root / "tecplot/2026R1-m1")), success=False)
         self.assertEqual(len(self.calls.read_text().splitlines()), 1)
+
+    def test_stage_only_skips_license_checkout_and_keeps_release_link(self):
+        first = self.build("first")
+        second = self.build("second", ("--stage-only",), FAKE_NO_LAYOUT="1")
+        staged = self.base / "installs/second/.hpc-pilot-modules/tecplot/2026R1"
+        self.assertTrue(staged.is_symlink())
+        self.assertIn(str(self.base / "installs/second/360/bin"), staged.read_text())
+        self.assertFalse(second.exists())
+        self.assertEqual(self.public.resolve(), first)
+        self.build("second")
+        self.assertEqual(self.public.resolve(), second)
+        self.assertEqual(len(self.calls.read_text().splitlines()), 2)

@@ -9,7 +9,8 @@ import subprocess
 import sys
 
 from install_common import (absolute_path, check_module_paths, installed_build, publish_module,
-                            run_slurm_smoke, tcl_string, validate_module_target, validate_slurm_script)
+                            run_slurm_smoke, stage_pilot_module, tcl_string, validate_module_target,
+                            validate_slurm_script)
 
 
 def arguments():
@@ -22,6 +23,7 @@ def arguments():
         parser.add_argument(flag, required=True, type=absolute_path, help=help_text)
     parser.add_argument("--license-server", help="optional RLM port@hostname to set in the module")
     parser.add_argument("--slurm-smoke", type=absolute_path, help="site sbatch script that runs the candidate smoke check")
+    parser.add_argument("--stage-only", action="store_true", help="install files and create a private pilot module without a runtime license check")
     parser.add_argument("--accept-license", required=True, action="store_true", help="confirm acceptance of the Tecplot license terms")
     args = parser.parse_args()
     if not re.fullmatch(r"20[0-9]{2}R[12]", args.release):
@@ -54,7 +56,8 @@ def find_tecplot(prefix):
 
 def deploy(args):
     validate_module_target(args)
-    validate_slurm_script(args.slurm_smoke)
+    if not args.stage_only:
+        validate_slurm_script(args.slurm_smoke)
     if not args.installer.is_file() or not os.access(str(args.installer), os.R_OK):
         raise ValueError("Missing or unreadable Tecplot installer: " + str(args.installer))
     public = args.module_root / "tecplot" / args.release
@@ -72,6 +75,9 @@ def deploy(args):
             text += "setenv teclmd_LICENSE {}\n".format(tcl_string(args.license_server))
             env["teclmd_LICENSE"] = args.license_server
         check_module_paths(args.modulefile, text, public)
+        if args.stage_only:
+            stage_pilot_module(args, "tecplot", text)
+            return
         if args.slurm_smoke:
             run_slurm_smoke(args, "tecplot", text, exe, env)
         else:

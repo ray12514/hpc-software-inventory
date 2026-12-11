@@ -10,7 +10,8 @@ import sys
 import tempfile
 
 from install_common import (absolute_path, check_module_paths, installed_build, publish_module,
-                            run_slurm_smoke, tcl_string, validate_module_target, validate_slurm_script)
+                            run_slurm_smoke, stage_pilot_module, tcl_string, validate_module_target,
+                            validate_slurm_script)
 
 
 SIMULINK_LIBRARY = Path("toolbox/simulink/blocks/library/simulink.slx")
@@ -117,7 +118,7 @@ def install_products(args, products):
             run_vendor(command, updater.parent, private / "update.log", "Applying offline MATLAB update", secret=key)
 
 
-def verify_install(args, modulefile):
+def check_installed_files(args):
     prefix = args.prefix.resolve(strict=True)
     matlab = prefix / "bin/matlab"
     require_executable(matlab)
@@ -132,7 +133,10 @@ def verify_install(args, modulefile):
             raise RuntimeError("Simulink library remains in the requested MATLAB-only installation: {}".format(marker))
         if not marker.is_file() or prefix not in marker.resolve(strict=True).parents:
             raise RuntimeError("The Simulink library is not a file inside the installation: {}".format(marker))
+    return prefix, matlab
 
+
+def verify_install(args, modulefile, prefix, matlab):
     # Use environment variables for paths and values rather than interpolating them into MATLAB code.
     env = os.environ.copy()
     env.pop("MATLABPATH", None)
@@ -194,6 +198,7 @@ def arguments():
     parser.add_argument("--update-package", type=absolute_path, help="unpacked offline Linux update for this release")
     parser.add_argument("--expect-update", type=int, help="verify the exact installed update number before publishing")
     parser.add_argument("--slurm-smoke", type=absolute_path, help="site sbatch script that runs the candidate smoke check")
+    parser.add_argument("--stage-only", action="store_true", help="install files and create a private pilot module without a runtime license check")
     args = parser.parse_args()
     if not re.fullmatch(r"R20[0-9]{2}[ab]", args.release) or args.release < "R2019a":
         parser.error("--release must be R2019a or later for MATLAB batch verification")
@@ -220,7 +225,8 @@ def module_text(args):
 
 def deploy(args):
     validate_module_target(args)
-    validate_slurm_script(args.slurm_smoke)
+    if not args.stage_only:
+        validate_slurm_script(args.slurm_smoke)
     products = validate_media(args)
     public = args.module_root / "matlab" / args.release
     text = module_text(args)
@@ -228,7 +234,11 @@ def deploy(args):
     configuration = {"release": args.release, "products": sorted(products), "media": str(args.media),
                      "update_package": str(args.update_package) if args.update_package else None}
     with installed_build(args.prefix, "matlab", configuration, lambda: install_products(args, products)):
-        verify_install(args, text)
+        prefix, matlab = check_installed_files(args)
+        if args.stage_only:
+            stage_pilot_module(args, "matlab", text)
+            return
+        verify_install(args, text, prefix, matlab)
         publish_module(args.modulefile, text, public)
     print("Published {} -> {}".format(public, args.modulefile))
     print("Users can load matlab/{} from {}.".format(args.release, args.module_root))

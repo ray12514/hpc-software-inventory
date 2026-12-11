@@ -225,3 +225,23 @@ source "$HPC_SMOKE_CHECK"
         verify, = self.events("matlab")
         self.assertIn("license('checkout','Simulink')", verify["expression"])
         self.assertEqual(self.link.resolve(), self.modulefile("slurm"))
+
+    def test_stage_only_creates_private_module_and_resumes_without_reinstalling(self):
+        self.invoke("working")
+        build = "pilot"
+        failure = self.base / "fail-matlab"
+        failure.touch()
+        self.invoke(build, extra=("--stage-only",))
+        stage = self.prefix(build) / ".hpc-pilot-modules"
+        self.assertEqual(stat.S_IMODE(stage.stat().st_mode), 0o700)
+        link = stage / "matlab/R2024a"
+        self.assertTrue(link.is_symlink())
+        self.assertIn(str(self.prefix(build) / "bin"), link.read_text())
+        self.assertFalse(self.modulefile(build).exists())
+        self.assertEqual([event["role"] for event in self.events("matlab")], ["matlab"])
+        self.assertEqual(self.link.resolve(), self.modulefile("working"))
+
+        failure.unlink()
+        self.invoke(build)
+        self.assertEqual(len(self.events("install")), 2)
+        self.assertEqual(self.link.resolve(), self.modulefile(build))

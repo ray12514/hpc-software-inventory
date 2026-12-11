@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -57,6 +58,20 @@ def publish_module(modulefile, text, public):
             link = Path(temp) / "release"
             link.symlink_to(modulefile)
             os.replace(str(link), str(public))
+
+
+def stage_pilot_module(args, app, text):
+    root = args.prefix / ".hpc-pilot-modules"
+    root.mkdir(mode=0o700, exist_ok=True)
+    info = root.lstat()
+    if root.is_symlink() or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+        raise ValueError("The pilot module directory must be private and owned by the installer account: " + str(root))
+    module = app + "/" + args.release
+    publish_module(root / ".modulefiles" / module, text, root / module)
+    print("Installed files checked. Licensed runtime verification pending.")
+    print("module use " + shlex.quote(str(root)))
+    print("module load " + module)
+    print("Rerun without --stage-only to verify the runtime and publish the release link.")
 
 
 @contextmanager

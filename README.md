@@ -4,7 +4,7 @@
 The collector runs on Python 3.6 or newer and uses Bash for module commands.
 Fleet collection uses the gateway's OpenSSH client to stream the collector to each remote host.
 
-To deploy licensed software and publish release modules, see [Install MATLAB on Linux](#install-matlab-on-linux) and [Install Tecplot 360 on Linux](#install-tecplot-360-on-linux).
+To deploy licensed software and publish release modules, see the [home-directory pilot](#pilot-both-installers-in-your-home-directory), [Install MATLAB on Linux](#install-matlab-on-linux) and [Install Tecplot 360 on Linux](#install-tecplot-360-on-linux).
 
 ## Quick start: pull and run on an HPC system
 
@@ -470,6 +470,30 @@ Update the catalog on a connected workstation after reviewing vendor release
 notes. Remote hosts never need vendor-site connectivity. If a site-approved
 target differs from vendor latest, keep a separate catalog with the approved
 target and document its provenance, rather than silently altering vendor data.
+
+## Pilot both installers in your home directory
+
+Use a fresh home-directory prefix for each application. Unpack your media archives into a separate directory. For MATLAB, point `--media` at the extracted directory containing `install`, `installer_input.txt` and the product archives. For Tecplot, point `--installer` at the Linux `.sh` inside the archive. Use the release names and license files that match your staged media.
+
+```bash
+pilot="$HOME/hpc-install-pilot"
+
+python3 scripts/install_matlab.py --release R2026b --stage-only \
+  --media "$pilot/media/matlab" --prefix "$pilot/apps/matlab/R2026b" \
+  --modulefile "$pilot/build-modules/matlab/R2026b" --module-root "$pilot/modulefiles" \
+  --fik-file "$pilot/license/R2026b.fik" --license-file "$pilot/license/license.dat" \
+  --accept-license
+
+python3 scripts/install_tecplot.py --release 2026R1 --stage-only \
+  --installer "$pilot/media/tecplot/tecplot360_2026r1_linux64.sh" \
+  --prefix "$pilot/apps/tecplot/2026R1" \
+  --modulefile "$pilot/build-modules/tecplot/2026R1" --module-root "$pilot/modulefiles" \
+  --accept-license
+```
+
+Stage mode checks that the vendor installer completed and that the expected launcher exists. For MATLAB it also checks the installed Simulink library against the requested profile. The scripts print the `module use` and `module load` commands for a private module tree under each prefix. From a fresh shell, use those commands and check the selected executable with `command -v matlab` or `command -v tec360`. You can also inspect MATLAB's `VersionInfo.xml` or try `tec360 -v` to see the installed version. [MathWorks installation metadata](https://www.mathworks.com/matlabcentral/answers/438125-how-can-i-determine-if-matlab-or-matlab-runtime-are-installed) · [Tecplot command line](https://tecplot.azureedge.net/products/360/current/360-quick-reference.html)
+
+When the license server is available, rerun with the same install inputs and remove `--stage-only`. The installer reuses the files, runs the licensed test and publishes to the chosen home-directory module root. Add `--slurm-smoke` to test on a compute node that can see your home directory. After the pilot passes, run the installer again with a fresh prefix and the site module paths and verify the production install there.
 
 ## Install MATLAB on Linux
 
